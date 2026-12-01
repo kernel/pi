@@ -208,8 +208,8 @@ for (const [name, entry] of Object.entries(file.mcpServers)) {
 - the stateless revision `2026-07-28` for servers that reject `initialize` (see [Protocol versions](#protocol-versions)), with `server/discover`, multi round-trip requests, and the `Mcp-*` HTTP headers
 - initialization and `notifications/initialized`
 - ping
-- paginated `tools/list`
-- `tools/call`, including structured content
+- paginated `tools/list`, `resources/list`, `resources/templates/list`, `skills/list`, and `resources/directory/read`
+- `tools/call` (including structured content), `resources/read`, and `skills/get` (SEP-2640 `io.modelcontextprotocol/skills`)
 - progress notifications and timeout renewal
 - request cancellation
 - Streamable HTTP sessions, the server-to-client GET stream with reconnection, and resumption of dropped response streams with `Last-Event-ID`

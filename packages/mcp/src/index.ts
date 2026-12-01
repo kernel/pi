@@ -87,6 +87,24 @@ export {
 } from "./protocol/types.ts";
 export { createMcpResultSchema } from "./result-schema.ts";
 export {
+	type GetSkillResult,
+	isSkill,
+	isSkillResource,
+	type ListSkillsResult,
+	MCP_SKILLS_EXTENSION,
+	type ReadResourceDirectoryResult,
+	SKILL_LIMITS,
+	type Skill,
+	type SkillCapabilities,
+	type SkillContentVerification,
+	type SkillFrontmatter,
+	type SkillManifestValidation,
+	type SkillResource,
+	skillCapabilitiesOf,
+	validateSkillManifest,
+	verifySkillContent,
+} from "./skills.ts";
+export {
 	type McpPipe,
 	type McpPipeHandlers,
 	PipeTransport,

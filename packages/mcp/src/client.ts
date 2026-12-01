@@ -51,6 +51,13 @@ import {
 	type SupportedProtocolVersion,
 	type Tool,
 } from "./protocol/types.ts";
+import {
+	type GetSkillResult,
+	isSkill,
+	type ListSkillsResult,
+	type ReadResourceDirectoryResult,
+	type Skill,
+} from "./skills.ts";
 import { jsonRpcErrorIn, McpHttpError } from "./transports/streamable-http.ts";
 import type { McpTransport } from "./transports/transport.ts";
 
@@ -209,6 +216,32 @@ function toResourceTemplate(item: Record<string, unknown>): ResourceTemplate {
 
 function pageCursor(page: { nextCursor?: string }): { nextCursor?: string } {
 	return page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor };
+}
+
+function validateCacheFields(
+	method: string,
+	value: Record<string, unknown>,
+): { ttlMs?: number; cacheScope?: string; _meta?: Record<string, unknown> } {
+	const result: { ttlMs?: number; cacheScope?: string; _meta?: Record<string, unknown> } = {};
+	if (value.ttlMs !== undefined) {
+		if (typeof value.ttlMs !== "number" || !Number.isFinite(value.ttlMs) || value.ttlMs < 0) {
+			throw invalid(`Invalid ttlMs in MCP ${method} result`);
+		}
+		result.ttlMs = value.ttlMs;
+	}
+	if (value.cacheScope !== undefined) {
+		if (typeof value.cacheScope !== "string") {
+			throw invalid(`Invalid cacheScope in MCP ${method} result`);
+		}
+		result.cacheScope = value.cacheScope;
+	}
+	if (isObject(value._meta)) result._meta = value._meta;
+	return result;
+}
+
+function validateGetSkillResult(value: unknown): GetSkillResult {
+	if (!isObject(value) || !isSkill(value.skill)) throw invalid("Invalid MCP skills/get result");
+	return { skill: value.skill, ...validateCacheFields("skills/get", value) };
 }
 
 function validateReadResourceResult(value: unknown): ReadResourceResult {
@@ -549,6 +582,64 @@ export class McpClient {
 
 	async readResource(uri: string, options: McpRequestOptions = {}): Promise<ReadResourceResult> {
 		return validateReadResourceResult(await this.request("resources/read", { uri }, options));
+	}
+
+	/** Every skill advertised via the MCP Skills extension (SEP-2640), following `nextCursor` through all pages. */
+	async listSkills(options: McpRequestOptions = {}): Promise<Skill[]> {
+		return (await this.listAll("skills/list", "skills", isSkill, options)) as unknown as Skill[];
+	}
+
+	/** One page of skills from `skills/list`, starting at `cursor`, preserving cache metadata. */
+	async listSkillsPage(cursor?: string, options: McpRequestOptions = {}): Promise<ListSkillsResult> {
+		const raw = await this.request("skills/list", cursor === undefined ? undefined : { cursor }, options);
+		const page = validateListPage("skills/list", "skills", raw, isSkill);
+		return {
+			skills: page.items as unknown as Skill[],
+			...pageCursor(page),
+			...validateCacheFields("skills/list", raw as Record<string, unknown>),
+		};
+	}
+
+	/** Fetch one skill entry by its `SKILL.md` resource URI via `skills/get`. */
+	async getSkill(uri: string, options: McpRequestOptions = {}): Promise<GetSkillResult> {
+		return validateGetSkillResult(await this.request("skills/get", { uri }, options));
+	}
+
+	/** Every direct child of a directory resource via `resources/directory/read`, following `nextCursor`. */
+	async readResourceDirectory(uri: string, options: McpRequestOptions = {}): Promise<Resource[]> {
+		const items: Resource[] = [];
+		const cursors = new Set<string>();
+		let cursor: string | undefined;
+		for (let pageNumber = 0; pageNumber < MAX_LIST_PAGES; pageNumber++) {
+			const page = await this.readResourceDirectoryPage(uri, cursor, options);
+			items.push(...page.resources);
+			if (page.nextCursor === undefined) return items;
+			if (cursors.has(page.nextCursor)) {
+				throw new Error(`MCP resources/directory/read returned duplicate cursor: ${page.nextCursor}`);
+			}
+			cursors.add(page.nextCursor);
+			cursor = page.nextCursor;
+		}
+		throw new Error(`MCP resources/directory/read exceeded ${MAX_LIST_PAGES} pages`);
+	}
+
+	/** One page of a directory resource via `resources/directory/read`, preserving cache metadata. */
+	async readResourceDirectoryPage(
+		uri: string,
+		cursor?: string,
+		options: McpRequestOptions = {},
+	): Promise<ReadResourceDirectoryResult> {
+		const raw = await this.request(
+			"resources/directory/read",
+			cursor === undefined ? { uri } : { uri, cursor },
+			options,
+		);
+		const page = validateListPage("resources/directory/read", "resources", raw, isResource);
+		return {
+			resources: page.items.map(toResource),
+			...pageCursor(page),
+			...validateCacheFields("resources/directory/read", raw as Record<string, unknown>),
+		};
 	}
 
 	private async listPage(
