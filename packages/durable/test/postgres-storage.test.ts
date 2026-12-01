@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites, registerStorageConformance } from "@earendil-works/pi-durable/testing";
 import pg from "pg";
@@ -249,7 +249,7 @@ describePostgres("Postgres value codec", () => {
 		const id = await storage.mintId<EntryId>();
 		const result = await storage.commit([[message(id)]], () => {}, context);
 		expect(result.stored).toBe(0);
-		expect(result.refused).toBeDefined();
+		expect(result.kind).toBe("refused");
 		const rows = await pool.query(`SELECT id FROM "${schema}".entries WHERE session_id=$1`, [session]);
 		expect(rows.rows).toEqual([]);
 	});
@@ -331,7 +331,7 @@ describePostgres("PostgresStorage round trips", () => {
 			(index) => receipts.push(index),
 			context,
 		);
-		expect(grouped).toEqual({ stored: 3 });
+		expect(grouped).toEqual({ kind: "stored", stored: 3 });
 		expect(receipts).toEqual([0, 1, 2]);
 		expect(queries).toBe(1);
 
@@ -364,7 +364,7 @@ describePostgres("PostgresStorage round trips", () => {
 			() => {},
 			context,
 		);
-		expect(copied).toEqual({ stored: 3 });
+		expect(copied).toEqual({ kind: "stored", stored: 3 });
 		// The two batches before the copy in one call, the copy's source read once they are durable, then the copy's call.
 		expect(queries).toBe(3);
 		expect((await storage.document(copyId, "current", context))?.value).toEqual({ n: 2 });

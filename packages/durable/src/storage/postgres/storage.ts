@@ -1,5 +1,6 @@
-import type { Context, JsonValue } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { apply, type Op } from "@earendil-works/chord/delta";
+import type { JsonValue } from "@earendil-works/chord/json";
 /** A refusal by one of the adapter's own checks while preparing a batch: the batches before it stand. */
 export class StorageRejected extends Error {
 	constructor(message: string, options?: ErrorOptions) {
@@ -423,16 +424,16 @@ export class PostgresStorage implements Storage {
 					}
 					if (result.code !== undefined) {
 						deliver();
-						return { stored: stored.length, refused: new Error(result.message) };
+						return { kind: "refused", stored: stored.length, refused: new Error(result.message) };
 					}
 				}
 				if (refused !== undefined) {
 					deliver();
-					return { stored: stored.length, refused: refused.error };
+					return { kind: "refused", stored: stored.length, refused: refused.error };
 				}
 			}
 			deliver();
-			return { stored: stored.length };
+			return { kind: "stored", stored: stored.length };
 		});
 	}
 
