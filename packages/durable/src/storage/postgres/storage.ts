@@ -293,6 +293,8 @@ export class PostgresStorage implements Storage {
 	private documentAddresses = new Map<string, string>();
 	private admitted = 0;
 	private commitEpoch = 0;
+	/** Commit calls sent and not yet absorbed: a read answered meanwhile may or may not have seen their batches. */
+	private committing = 0;
 	private drained: (() => void) | undefined;
 
 	private constructor(
@@ -396,6 +398,7 @@ export class PostgresStorage implements Storage {
 				}
 				if (chunk.length > 0) {
 					let result: CommitBatchesResult;
+					this.committing++;
 					try {
 						const row = (
 							await this.pool.query<{ readonly result: string }>(
@@ -412,6 +415,7 @@ export class PostgresStorage implements Storage {
 						if (row === undefined) throw new Error("Durable Postgres commit returned no result");
 						result = JSON.parse(row.result) as CommitBatchesResult;
 					} catch (error) {
+						this.committing--;
 						deliver();
 						throw this.commitError(error);
 					}
@@ -422,6 +426,7 @@ export class PostgresStorage implements Storage {
 						this.absorb(batch.writes, batch.actions, batch.documents, seq);
 						stored.push(seq);
 					}
+					this.committing--;
 					if (result.code !== undefined) {
 						deliver();
 						return { kind: "refused", stored: stored.length, refused: new Error(result.message) };
@@ -607,12 +612,12 @@ export class PostgresStorage implements Storage {
 				: typeof idOrContext === "number"
 					? idFromNumber<EntryId>(idOrContext)
 					: undefined;
-		if (id === undefined) throw new TypeError("Storage.entry() requires an entry ID");
+		if (id === undefined) throw new StorageRequestError("Storage.entry() requires an entry ID");
 		let conversation: ConversationRecord | undefined;
 		if (context !== undefined) {
 			const conversationId = idFromNumber<ConversationId>(idOrConversationId);
 			conversation = await this.readConversation(conversationId);
-			if (conversation === undefined) throw new Error(`Unknown conversation: ${conversationId}`);
+			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		}
 		let stored = this.entries.get(id);
 		if (stored === undefined) {
@@ -644,7 +649,7 @@ export class PostgresStorage implements Storage {
 		atOrBeforeEntryId: EntryId | undefined,
 	): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
 		let conversation = await this.readConversation(conversationId);
-		if (conversation === undefined) throw new Error(`Unknown conversation: ${conversationId}`);
+		if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		let upper = atOrBeforeEntryId ?? Number.POSITIVE_INFINITY;
 		while (true) {
 			const ids = await this.headMarkerIds(conversation.id);
@@ -1162,8 +1167,13 @@ export class PostgresStorage implements Storage {
 		}
 	}
 
+	/**
+	 * Whether a read that began at `epoch` may fill a mutable cache. Not once a commit was absorbed since: the read may
+	 * predate it, and would put the older state back. Not while a commit is in flight either: the read may already
+	 * show its batches, which absorbing would then apply a second time.
+	 */
 	private cacheCurrent(epoch: number): boolean {
-		return this.codec === undefined || epoch === this.commitEpoch;
+		return epoch === this.commitEpoch && this.committing === 0;
 	}
 
 	private loseOwnership(error: Error): void {
@@ -1266,7 +1276,7 @@ export class PostgresStorage implements Storage {
 		if (row?.record === null || row?.record === undefined) return undefined;
 		const record = parseJson<DocumentRecord>(row.record);
 		if (at !== "current" && isCurrentOnly(record)) {
-			throw new Error(`Document ${id} does not retain historical content`);
+			throw new StorageRequestError(`Document ${id} does not retain historical content`);
 		}
 		if (!isAliveAt(record, at)) return undefined;
 		const revisions =

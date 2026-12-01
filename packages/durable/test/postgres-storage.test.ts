@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites, registerStorageConformance } from "@earendil-works/pi-durable/testing";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { StorageRequestError } from "../src/errors.ts";
 import { idFromNumber } from "../src/ids.ts";
 import type { PostgresPool } from "../src/storage/postgres/database.ts";
 import {
@@ -368,6 +369,126 @@ describePostgres("PostgresStorage round trips", () => {
 		// The two batches before the copy in one call, the copy's source read once they are durable, then the copy's call.
 		expect(queries).toBe(3);
 		expect((await storage.document(copyId, "current", context))?.value).toEqual({ n: 2 });
+	});
+});
+
+describePostgres("PostgresStorage reads that overlap a commit", () => {
+	/** A pool whose next query containing `match` runs in Postgres at once and is answered only when released. */
+	function holdingPool() {
+		let held: { readonly match: string; readonly reached: () => void; readonly released: Promise<void> } | undefined;
+		const holding: PostgresPool = {
+			query: async (text, values) => {
+				const result = await pool.query(text, values);
+				const hold = held;
+				if (hold !== undefined && text.includes(hold.match)) {
+					held = undefined;
+					hold.reached();
+					await hold.released;
+				}
+				return result;
+			},
+			connect: () => pool.connect(),
+		};
+		return {
+			pool: holding,
+			hold(match: string): { readonly reached: Promise<void>; readonly release: () => void } {
+				const reached = Promise.withResolvers<void>();
+				const released = Promise.withResolvers<void>();
+				held = { match, reached: reached.resolve, released: released.promise };
+				return { reached: reached.promise, release: released.resolve };
+			},
+		};
+	}
+
+	/** A Session holding one document with the text "a", reopened so nothing of it is cached. */
+	async function reopenedWithDocument() {
+		const session = randomUUID();
+		const first = await openStorage(session);
+		await createRoot(first);
+		const id = await first.mintId<DocumentId>();
+		const record: DocumentCreate = {
+			id,
+			kind: "overlap",
+			scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
+			history: "latest",
+			fork: "current",
+		};
+		await commitWrites(
+			first,
+			[{ type: "document.create", record, content: { kind: "base", version: 1, value: { text: "a" } } }],
+			context,
+		);
+		await first.close(context);
+		const gate = holdingPool();
+		const storage = await PostgresStorage.open(gate.pool, { session, schema, migrate: false });
+		openStorages.add(storage);
+		const append: StorageWrite = {
+			type: "document.change",
+			id,
+			content: { kind: "delta", version: 1, ops: [["a", ["text"], "b"]] },
+		};
+		return { storage, gate, id, append };
+	}
+
+	it("does not apply a commit twice to a document read after Postgres stored it and before it was absorbed", async () => {
+		const { storage, gate, id, append } = await reopenedWithDocument();
+		const stored = gate.hold("commit_batches");
+		const committing = commitWrites(storage, [append], context);
+		try {
+			await stored.reached;
+			expect((await storage.document(id, "current", context))?.value).toEqual({ text: "ab" });
+		} finally {
+			stored.release();
+		}
+		await committing;
+		expect((await storage.document(id, "current", context))?.value).toEqual({ text: "ab" });
+	});
+
+	it("does not put back a document read before a commit and answered after it", async () => {
+		const { storage, gate, id, append } = await reopenedWithDocument();
+		const read = gate.hold("json_agg");
+		const reading = storage.document(id, "current", context);
+		try {
+			await read.reached;
+			await commitWrites(storage, [append], context);
+		} finally {
+			read.release();
+		}
+		expect((await reading)?.value).toEqual({ text: "a" });
+		expect((await storage.document(id, "current", context))?.value).toEqual({ text: "ab" });
+	});
+});
+
+describePostgres("PostgresStorage invalid requests", () => {
+	it("fail the read with StorageRequestError, not the Session", async () => {
+		const storage = await openStorage();
+		await createRoot(storage);
+		const entryId = await storage.mintId<EntryId>();
+		const documentId = await storage.mintId<DocumentId>();
+		const seq = await commitWrites(
+			storage,
+			[
+				message(entryId),
+				{
+					type: "document.create",
+					record: {
+						id: documentId,
+						kind: "latest",
+						scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
+						history: "latest",
+						fork: "current",
+					},
+					content: { kind: "base", version: 1, value: {} },
+				},
+			],
+			context,
+		);
+		const unknown = idFromNumber<ConversationId>(999_999);
+		await expect(storage.entry(unknown, entryId, context)).rejects.toBeInstanceOf(StorageRequestError);
+		await expect(storage.findLatestHeadMarker(unknown, undefined, context)).rejects.toBeInstanceOf(
+			StorageRequestError,
+		);
+		await expect(storage.document(documentId, seq, context)).rejects.toBeInstanceOf(StorageRequestError);
 	});
 });
 
