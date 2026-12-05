@@ -5,11 +5,11 @@
 // it is gone; a thing of another kind is denied; `name` is on every reference, and a rename re-admits each holder once,
 // a call running on it rejected `unavailable` (pinned, ERNDL-1182); holding 40 things in one workspace attaches once
 // and runs no live query; the index's reads and computations are counted; a kind's plugin reloaded at a next version
-// reads its rows through `tickMapping` and admits the new contract; reloads of the things plugin and of a kind's plugin
-// while things are held lose nothing; the caches and handles let go of what they were keyed by. A family's thing
-// (`admitFamilyThing`) is admitted with its family member installed or not: a member uninstalled or reinstalled
-// re-admits each holder of its things once and nobody else, a reload of its code nobody (the next call runs the new
-// code), and a `defineThing` kind's holders never; its decisions go with their answers.
+// reads its rows through `tickMapping` and admits the new contract; a kind's plugin removed leaves its things answered
+// by its recorded ticks at version 0; reloads of the things plugin and of a kind's plugin while things are held lose
+// nothing; the caches and handles let go of what they were keyed by. A kind implementing an interface is admitted with
+// the interface's members by the interface's ticks and its own by its own; one implementing kind's plugin uninstalled
+// ends its holders' objects only, a reinstall admits them again, and other kinds' holders are never rebuilt.
 
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -31,8 +31,8 @@ import { collected, eventually, within } from "../../../test/until.ts";
 import { type AccessHandle, AccessHandles, Gives, ThingsStore } from "../contract.server.ts";
 import type { Party, Source } from "../contract.ts";
 import { defineThing } from "../kind.ts";
-import { thingFamilyMemberServer, thingServer } from "../thing-server.ts";
-import { DEVICE_BUILDS, DEVICES, Device, NO_REMOTE, REMOTE, Remote } from "./devices.ts";
+import { thingServer } from "../thing-server.ts";
+import { DEVICE_BUILDS, DEVICES, Local, NO_REMOTE, REMOTE, Remote } from "./devices.ts";
 import { BOARD, BOARD_PLUGIN, Board, BUILDS, boardFacet, GATE } from "./kinds.ts";
 import { type World, world } from "./world.ts";
 
@@ -60,10 +60,7 @@ const board = (workspace: string, name = "b") =>
 
 /** A plain workspace under `parent`. */
 const plain = (parent: string, name: string) =>
-	store.make(
-		{ kind: "things.workspace", familyMember: "things.plain", workspace: parent, name, input: {}, by: BY },
-		context,
-	);
+	store.makeWorkspace({ kind: "things.plain", workspace: parent, name, input: {}, by: BY }, context);
 
 /** Runs `fn` as `principal`. */
 function as<T>(principal: P4Principal, fn: (ctx: Ctx<P4Principal>) => Promise<T>): Promise<T> {
@@ -195,9 +192,7 @@ describe("a thing held by a person or an agent", () => {
 			ticks: ["draw"],
 			depth: 0,
 			name: "o",
-			familyMember: Other.name,
-			memberVersion: 1,
-			memberFingerprint: "",
+			implements: "",
 		});
 		gives.release();
 		await as(ada, async (ctx) => {
@@ -279,33 +274,32 @@ describe("counted work", () => {
 		await put(pi, { kind: "person", person: ada.id });
 		const things: string[] = [];
 		for (let i = 0; i < 40; i++) things.push(await board(pi));
-		const [attaches, runs] = [w.count("things.access.attaches"), w.count("chord.query.runs")];
+		const [attaches, runs] = [w.count("things.world.attaches"), w.count("chord.query.runs")];
 		await as(ada, async (ctx) => {
 			for (const thing of things) await ctx.get(Board.contract, { workspace: pi, thing });
 		});
-		assert.equal(w.count("things.access.attaches") - attaches, 1);
+		assert.equal(w.count("things.world.attaches") - attaches, 1);
 		assert.equal(w.count("chord.query.runs") - runs, 0);
 	});
 
-	it("a first question at depth 5 with a person costs 27 reads, a second none; results are computed once", async () => {
+	it("a first question at depth 5 reads no store query and computes each workspace once; a second computes nothing", async () => {
 		let at = pi;
 		for (let i = 0; i < 4; i++) at = await plain(at, `w${i}`);
 		const ada = await person("Ada");
-		// The store's next object starts with nothing loaded.
+		// The store's next object starts with nothing computed.
 		await w.reload("@earendil-works/p4-things", context);
-		const reads = w.count("things.access.reads");
-		const computes = w.count("things.access.computes");
+		const runs = w.count("chord.query.runs");
+		const computes = w.count("things.world.computes");
 		const gives = await w.host.get(Gives, { workspace: at, caller: `person:${ada.id}` }, context);
-		assert.equal(w.count("things.access.reads") - reads, 27);
-		assert.equal(w.count("things.access.computes") - computes, 5);
+		assert.equal(w.count("chord.query.runs") - runs, 0);
+		assert.equal(w.count("things.world.computes") - computes, 5);
 		const again = await w.host.get(Gives, { workspace: pi, caller: `person:${ada.id}` }, context);
-		assert.equal(w.count("things.access.reads") - reads, 27);
-		assert.equal(w.count("things.access.computes") - computes, 5);
+		assert.equal(w.count("things.world.computes") - computes, 5);
 		gives.release();
 		again.release();
 	});
 
-	it("a change reads again only what it touched, and recomputes at and below it", async () => {
+	it("a change recomputes only at and below the workspace it touched, and asks only the views there", async () => {
 		const team = await plain(pi, "team");
 		const other = await plain(pi, "other");
 		const ada = await person("Ada");
@@ -313,17 +307,44 @@ describe("counted work", () => {
 			w.host.hold(Gives, { workspace, caller: `person:${ada.id}` }, context),
 		);
 		for (const ref of held) await until(ref.state, (state) => state.kind === "live", within("live", context));
-		const [reads, computes] = [w.count("things.access.reads"), w.count("things.access.computes")];
+		const [asks, computes] = [w.count("things.world.asks"), w.count("things.world.computes")];
 		await put(team, { kind: "person", person: ada.id });
-		assert.equal(w.count("things.access.reads") - reads, 5);
-		assert.equal(w.count("things.access.computes") - computes, 1);
+		assert.equal(w.count("things.world.asks") - asks, 1);
+		assert.equal(w.count("things.world.computes") - computes, 1);
 		for (const ref of held) ref.release();
 	});
 });
 
 describe("the kinds registry", () => {
-	it("a kind's plugin removed: its ticks count for nothing; back again, they count", async () => {
+	it("a kind's plugin removed: its things are answered by its recorded ticks at version 0; back again, at its own", async () => {
 		const ada = await person("Ada");
+		await put(pi, { kind: "person", person: ada.id });
+		const thing = await board(pi);
+		const gives = await w.host.get(Gives, { workspace: pi, caller: `person:${ada.id}` }, context);
+		const before = await until(gives.answers, (answers) => answers[thing] !== undefined, within("held", context));
+		await w.reload(
+			BOARD_PLUGIN,
+			context,
+			defineFacet(() => {}),
+		);
+		const gone = await until(
+			gives.answers,
+			(answers) => answers[thing]?.version === 0,
+			within("the removal", context),
+		);
+		assert.deepEqual(gone[thing]?.ticks, before[thing]?.ticks);
+		assert.equal(gone[thing]?.implements, "");
+		await w.reload(BOARD_PLUGIN, context, BOARD.facet);
+		await until(
+			gives.answers,
+			(answers) => answers[thing]?.version === Board.contract.version,
+			within("the return", context),
+		);
+		gives.release();
+	});
+
+	it("a write's check answers a removed kind's thing by its recorded ticks too", async () => {
+		const [ada, kim] = [await person("Ada"), await person("Kim")];
 		await put(pi, { kind: "person", person: ada.id });
 		const thing = await board(pi);
 		const gives = await w.host.get(Gives, { workspace: pi, caller: `person:${ada.id}` }, context);
@@ -332,10 +353,13 @@ describe("the kinds registry", () => {
 			context,
 			defineFacet(() => {}),
 		);
-		await until(gives.answers, (answers) => answers[thing] === undefined, within("the removal", context));
-		await w.reload(BOARD_PLUGIN, context, BOARD.facet);
-		await until(gives.answers, (answers) => answers[thing]?.ticks.length === 1, within("the return", context));
+		await until(gives.answers, (answers) => answers[thing]?.version === 0, within("the removal", context));
 		gives.release();
+		const mark = (who: string) =>
+			store.setMark({ person: who, workspace: pi, row: thing, mark: "test.none", value: true }, context);
+		// Let in by the recorded Read, Ada gets the mark's own refusal; Kim, put in nowhere, the permission's.
+		await assert.rejects(mark(ada.id), /no mark test\.none/);
+		await assert.rejects(mark(kim.id), /is not given in/);
 	});
 
 	it("a kind's plugin at its next version: its rows read through `tickMapping`, the new contract admitted", async () => {
@@ -397,7 +421,7 @@ describe("reloads while things are held", () => {
 				context,
 			);
 			await until(ref.state, () => ref.doWrite !== undefined, within("the change after the reloads", context));
-			assert.deepEqual(members(ref), ["write"]);
+			assert.deepEqual(members(ref), ["read", "write"]);
 			assert.ok(!states.includes("failed"), `states: ${states.join(", ")}`);
 			await watching.stop();
 		});
@@ -469,8 +493,8 @@ describe("caches and handles", () => {
 	});
 });
 
-describe("a family's thing", () => {
-	/** A world with the device family, both members installed; Ada in Pi; a remote and a local device made there. */
+describe("a kind implementing an interface", () => {
+	/** A world with the device interface's owner and both device kinds; Ada in Pi; a remote device made there. */
 	async function devices() {
 		await w.close(context);
 		w = await world(context, [DEVICES, REMOTE]);
@@ -478,55 +502,59 @@ describe("a family's thing", () => {
 		pi = (await store.workspaces.children.page({ parent: "" }, 1, context)).items[0]!.workspace;
 		const ada = await person("Ada");
 		await put(pi, { kind: "person", person: ada.id });
-		const device = (familyMember: string, input: unknown) =>
-			store.make({ kind: Device.name, familyMember, name: familyMember, workspace: pi, input, by: BY }, context);
-		const box = await device("test.remote", { config: { host: "box" } });
-		const here = await device("test.local", {});
+		const box = await store.make(
+			{ kind: Remote.name, name: "box", workspace: pi, input: { address: { host: "box" } }, by: BY },
+			context,
+		);
+		const here = await eventually(
+			() => w.rows("things").find((row) => row.kind === Local.name)?.thing as string | undefined,
+			(thing) => thing !== undefined,
+		);
+		await store.link({ workspace: pi, thing: here! }, context);
 		DEVICE_BUILDS.length = 0;
-		return { ada, box, here };
+		return { ada, box, here: here! };
 	}
 
-	it("re-admits each holder of an uninstalled member's things once, without its part; a reinstall once more, with it", async () => {
-		const { ada, box, here } = await devices();
-		await as(ada, async (ctx) => {
-			const remote = await ctx.get(Device.contract, { workspace: pi, thing: box });
-			const local = await ctx.get(Device.contract, { workspace: pi, thing: here });
-			assert.equal(await remote.doUse!(ctx), `remote box ${box}`);
-			assert.deepEqual(DEVICE_BUILDS.sort(), [`${box} bound`, `${here} bound`].sort());
-			DEVICE_BUILDS.length = 0;
-			await w.reload(REMOTE.name, context, NO_REMOTE);
-			await until(remote.status, (status) => status === "unavailable", within("the uninstall", ctx));
-			assert.deepEqual(DEVICE_BUILDS, [`${box} none`]);
-			await w.reload(REMOTE.name, context, REMOTE.facet);
-			await until(remote.status, (status) => status === "ready", within("the reinstall", ctx));
-			assert.deepEqual(DEVICE_BUILDS, [`${box} none`, `${box} bound`]);
-			assert.equal(await remote.doUse!(ctx), `remote box ${box}`);
-			assert.equal(local.status.value, "ready");
-		});
-	});
-
-	it("re-admits nobody on a reload of the member's code: the next call runs the new code", async () => {
+	it("is admitted with its interface's members by the interface's ticks and its own by its own; a grant rebinds", async () => {
 		const { ada, box } = await devices();
 		await as(ada, async (ctx) => {
-			const remote = await ctx.get(Device.contract, { workspace: pi, thing: box });
+			const remote = await ctx.get(Remote.contract, { workspace: pi, thing: box });
+			// The interface's default Use (everyone): `doUse`, and the plain status; Edit is the kind's own, not given.
 			assert.equal(await remote.doUse!(ctx), `remote box ${box}`);
-			DEVICE_BUILDS.length = 0;
-			const next = defineFacet((host) =>
-				thingFamilyMemberServer(host, Remote, {
-					connect: async (config, thing) => `next ${config.host} ${thing}`,
-					describe: async () => "next",
-				}),
-			);
-			await w.reload(REMOTE.name, context, next);
-			await eventually(
-				() => remote.doUse!(ctx),
-				(answer) => answer === `next box ${box}`,
-			);
-			assert.deepEqual(DEVICE_BUILDS, []);
+			assert.deepEqual([remote.address, remote.setAddress], [undefined, undefined]);
+			await grant(pi, box, { kind: "person", person: ada.id }, ["edit"]);
+			await until(remote.state, () => remote.setAddress !== undefined, within("the rebind", ctx));
+			assert.equal(await until(remote.address!, (address) => address !== "", ctx), "box");
 		});
 	});
 
-	it("leaves a `defineThing` kind's holders be when a family member is installed or removed", async () => {
+	it("one kind's plugin uninstalled ends its holders' objects and leaves the other kind's be; a reinstall admits them again", async () => {
+		const { ada, box, here } = await devices();
+		await as(ada, async (ctx) => {
+			const remote = await ctx.get(Remote.contract, { workspace: pi, thing: box });
+			const local = await ctx.get(Local.contract, { workspace: pi, thing: here });
+			assert.equal(await local.doUse!(ctx), `local ${here}`);
+			DEVICE_BUILDS.length = 0;
+			const gives = await w.host.get(Gives, { workspace: pi, caller: `person:${ada.id}` }, context);
+			await w.reload(REMOTE.name, context, NO_REMOTE);
+			// Answered by its recorded ticks at version 0: its holders' object is gone with the kind's server facet.
+			await until(gives.answers, (answers) => answers[box]?.version === 0, within("the uninstall", ctx));
+			await until(remote.state, (state) => state.kind !== "live", within("unavailable", ctx));
+			await w.reload(REMOTE.name, context, REMOTE.facet);
+			await until(gives.answers, (answers) => (answers[box]?.version ?? 0) > 0, within("the reinstall", ctx));
+			gives.release();
+			await until(remote.state, () => remote.doUse !== undefined, within("the rebind", ctx));
+			assert.equal(await remote.doUse!(ctx), `remote box ${box}`);
+			// The local device's holder was never rebuilt.
+			assert.deepEqual(
+				DEVICE_BUILDS.filter((build) => build.startsWith(Local.name)),
+				[],
+			);
+			assert.equal(await local.doUse!(ctx), `local ${here}`);
+		});
+	});
+
+	it("leaves a board's holders be when a device kind's plugin is uninstalled or installed", async () => {
 		const { ada } = await devices();
 		const plan = await board(pi, "Plan");
 		await as(ada, async (ctx) => {
@@ -536,22 +564,5 @@ describe("a family's thing", () => {
 			await w.reload(REMOTE.name, context, REMOTE.facet);
 			assert.deepEqual(BUILDS, []);
 		});
-	});
-
-	it("lets a decision go with its answer", async () => {
-		const { ada, box } = await devices();
-		const gone = await as(ada, async (ctx) => {
-			const held = await ctx.get(Device.contract, { workspace: pi, thing: box });
-			const gives = await w.host.get(Gives, { workspace: pi, caller: `person:${ada.id}` }, context);
-			const answer = new WeakRef(gives.answers.value[box]!);
-			gives.release();
-			// A new answer replaces it (Edit given): the old one, and both its decisions, are no one's any more.
-			await grant(pi, box, { kind: "person", person: ada.id }, ["edit"]);
-			await until(held.state, () => held.setConfig !== undefined, within("the rebind", context));
-			await w.reload(REMOTE.name, context, NO_REMOTE);
-			await until(held.status, (status) => status === "unavailable", within("the uninstall", ctx));
-			return answer;
-		});
-		assert.ok(await collected([gone]));
 	});
 });

@@ -1,58 +1,77 @@
 // The things store (`ThingsStore`): the only writer of the things plugin's tables (data model F: on disk only what
-// people set), their named queries, every write, and the access index in memory (`access.ts`), which its object owns,
-// reads through the same named queries (`reader.ts`), and hands admissions through `AccessHandles`. Every write is one
-// transaction, run one at a time with the index's loads, and followed by the index before the write answers, so a
-// caller's next admission sees it; the index and the writes see the kinds as one snapshot, installed in the index's
-// queue. Effects come after the commit: the `deleted` hooks of what it removed (`lifecycle.ts`), the sign-ins of the
-// persons it removed (`sign-outs.ts`), a kind's one thing made again (`one.ts`). Pi and the machine owner's person are
-// made at the first start. The writes themselves are the tree's (`tree.ts`), the tick rows' (`ticks.ts`), the people's
-// (`people.ts`), the cleanup's (`cleanup.ts`) and the make path's (`make.ts`); the tables are `tables.ts`'s.
+// people set), their named queries, every write, and the World (`world.ts`): the tables in memory (`caches.ts`) with
+// the rules and views over them, which its object owns and hands admissions through `AccessHandles`. Every write is one
+// transaction; one a rule allows is decided in its commit step (`tx.check`: the rules over the caches through the step,
+// `access-rules.ts`), and the World follows every commit before the write answers, so a caller's next admission sees
+// it. The World sees the kinds as the snapshot the store installs at each registry change; a check reads the registries
+// now. Each kind's summary in use is judged synchronously (`summaries.ts`). Effects come after the commit: the
+// `deleted` hooks of what it removed (`lifecycle.ts`), the sign-ins of the persons it removed (`sign-outs.ts`), a
+// kind's one thing made again (`one.ts`). Pi and the machine owner's person are made at the first start. The writes
+// themselves are the tree's (`tree.ts`), the tick rows' (`ticks.ts`), the people's (`people.ts`), the cleanup's
+// (`cleanup.ts`) and the make path's (`make.ts`); the tables are `tables.ts`'s.
 
 import {
 	and,
-	BACKGROUND_CONTEXT,
 	type Context,
 	type Ctx,
 	eq,
 	type FacetHost,
-	forbidden,
 	inArray,
 	invalid,
 	type P4Principal,
 	prefix,
 	query,
-	reportError,
-	type Schema,
 	type StoreSelf,
 	type TableItem,
 	type Tx,
 } from "@earendil-works/p4/v1";
 import { checkValue, ServerRuntime } from "@earendil-works/p4/v1/server";
-import { AccessIndex, type Asks, type Offered, type Touched } from "./access.ts";
+import { ArchiveWrites } from "./archive.ts";
+import { archivedRows } from "./archived-lists.ts";
+import { openCaches } from "./caches.ts";
 import { callerOfKey } from "./callers.ts";
+import {
+	type Checked,
+	Checks,
+	guarded,
+	hereCheck,
+	letInCheck,
+	linkCheck,
+	linkHereCheck,
+	moveCheck,
+	offerCheck,
+	permitted,
+} from "./checks.ts";
 import { Cleanup } from "./cleanup.ts";
 import {
 	AccessHandles,
 	type ArchivedOf,
+	type KindHook,
+	KindHooks,
+	Selections,
 	SignOuts,
-	type ThingHook,
-	ThingHooks,
+	ThingInterfaces,
 	ThingKinds,
+	ThingMarks,
 	ThingsStore,
+	WorkspaceKinds,
 } from "./contract.server.ts";
-import { type Caller, type Party, partyKey, WORKSPACE_KIND } from "./contract.ts";
-import { declaredOf, FamilyMemberRegistries, type FamilyMembersTable, fitOf } from "./family.ts";
-import { unreadableWhy } from "./family-config.ts";
-import type { ServerHooks } from "./hooks.ts";
+import { managedByOf, WORKSPACE_KIND } from "./contract.ts";
+import type { OwnerHistories } from "./interface.ts";
+import { InviteWrites, inviteRefusal, makeCheck, refusedRedemption } from "./invites.ts";
 import { incarnationOf, untilRegistrationChange } from "./jobs.ts";
 import type { KindInfo } from "./kind.ts";
-import { type DeleteOf, type HookPart, type RetireArgs, serveLifecycle } from "./lifecycle.ts";
+import { FormRecorder } from "./kind-forms.ts";
+import { type DeleteOf, type RetireArgs, serveLifecycle } from "./lifecycle.ts";
+import { type Kinds, kindsLookupOf } from "./lookup.ts";
 import { type MakeStore, make } from "./make.ts";
 import { catalogOf } from "./makes.ts";
-import { messages } from "./messages.ts";
+import { modelOffered } from "./model-offered.ts";
+import { MarkWrites } from "./my-marks.ts";
 import { OneSeeding } from "./one.ts";
-import { type MadeNow, PendingMakesRun } from "./pending-makes.ts";
+import { type MadeAs, type MadeNow, PendingMakesRun } from "./pending-makes.ts";
 import {
+	addToGroupRefusal,
 	GroupColumns,
 	GroupMembers,
 	Groups,
@@ -61,13 +80,19 @@ import {
 	PersonColumns,
 	Persons,
 } from "./people.ts";
-import { namesOf, offeredTo, offers } from "./picker.ts";
-import { type Kinds, lookupOf, readAll, readerOf } from "./reader.ts";
-import { serveRemoval, type Told } from "./removal.ts";
+import { readAll } from "./read-all.ts";
+import { serveRemoval } from "./removal.ts";
+import { RowFacts } from "./row-facts.ts";
 import { serveSignOuts } from "./sign-outs.ts";
+import { Summaries } from "./summaries.ts";
+import type { SummaryDeclaration } from "./summary.ts";
 import {
+	ArchiveClock,
 	type Changes,
+	HomeMark,
+	KindForms,
 	Links,
+	Marks,
 	type Retired,
 	type Retiring,
 	Switches,
@@ -78,12 +103,13 @@ import {
 	WorkspaceMembers,
 	Workspaces,
 } from "./tables.ts";
-import { TickWrites } from "./ticks.ts";
-import { TreeWrites } from "./tree.ts";
-import type { WorkspaceMemberData } from "./workspace.ts";
+import { type MakeTarget, TickWrites } from "./ticks.ts";
+import { linkRefusal, liveBelowRefusal, moveRefusal, putPartyRefusal, type TreeKinds, TreeWrites } from "./tree.ts";
+import { WORKSPACE_ITEM, type WorkspaceKindInfo } from "./workspace.ts";
+import { World } from "./world.ts";
 
-/** A write checked first, in the same operation of the index: whether it may run, and what it answers if not. */
-export type Checked<R> = { allowed(asks: Asks): Promise<boolean>; refused(): R };
+/** The key of the install's default app's one row (`things.home`). */
+const HOME = "home";
 
 /** Serves `ThingsStore` on `host`. */
 export function serveStore(host: FacetHost<P4Principal>): void {
@@ -95,138 +121,221 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 			workspaceMembers: self.table(WorkspaceMembers),
 			switches: self.table(Switches),
 			ticks: self.table(TickRows),
+			marks: self.table(Marks),
+			kindForms: self.table(KindForms),
+			archiveClock: self.table(ArchiveClock),
+			home: self.table(HomeMark),
 			...openPeopleTables(self),
 		};
 		const kinds = self.registry(ThingKinds);
-		const hooks = self.registry(ThingHooks);
-		const members = self.registry(FamilyMemberRegistries.server);
+		const hooks = self.registry(KindHooks);
+		const workspaceKinds = self.registry(WorkspaceKinds);
+		const interfaces = self.registry(ThingInterfaces);
 		const signOutsRegistry = self.registry(SignOuts);
 		// The machine's user names the owner's person at the first start.
 		const runtime = self.registry(ServerRuntime);
 		const q = namedQueries(self, t);
+		const caches = openCaches(self, t);
 		const people = new PeopleWrites(t);
-		// The kinds as the store's index and writes see them: one snapshot, installed inside the index's queue when the
-		// registry changes (`kindsChanged`), so an operation never mixes two generations of a kind.
+		// The kinds as the World sees them: one snapshot, installed at each registry change (`kindsChanged`), so a
+		// question of the World never mixes two generations of a kind.
 		let installed: ReadonlyMap<string, TableItem<KindInfo>> | undefined;
+		// The interfaces' owners installed with them: what a kind is listed as implementing follows its owner.
+		let installedOwners: OwnerHistories | undefined;
 		let lookup: Kinds | undefined;
 		const kindTable = () => {
 			installed ??= kinds.value;
 			return installed;
 		};
+		const ownerTable = () => {
+			installedOwners ??= interfaces.value;
+			return installedOwners;
+		};
+		// An uninstalled kind's ticks as the store recorded them (`kind-forms.ts`), as adopted.
+		const recordedTicks = (kind: string) => caches.forms.get({ kind })?.ticks;
+		// The World reads a workspace's own tick rows as the `Workspace` contract's: its entry beside the kinds.
 		const kindsNow = () => {
-			lookup ??= lookupOf(kindTable());
+			lookup ??= kindsLookupOf(kindTable(), ownerTable())(recordedTicks);
 			return lookup;
 		};
+		const kindItem = (kind: string): TableItem<KindInfo> | undefined =>
+			kind === WORKSPACE_KIND ? WORKSPACE_ITEM : kindTable().get(kind);
 		const kindOf = (kind: string): TableItem<KindInfo> => {
-			const item = kindTable().get(kind);
+			const item = kindItem(kind);
 			if (item === undefined) throw invalid("args", `things: no kind ${kind}`);
 			return item;
 		};
-		const workspaceMember = (familyMember: string) =>
-			// The workspace family's members are declared with its helper (`workspace.ts`): their data is a member's.
-			members.value.get(WORKSPACE_KIND)?.get(familyMember)?.value.data as WorkspaceMemberData | undefined;
+		const workspaceKind = (kind: string) => workspaceKinds.value.get(kind)?.value;
 		const cleanup = new Cleanup(t);
-		const grants = new TickWrites(t, kindOf, () => members.value);
-		const tree = new TreeWrites(
-			t,
-			{
-				kind: kindOf,
-				workspaceMember,
-				member: (kind, familyMember) => members.value.get(kind)?.get(familyMember)?.value,
-			},
-			grants,
-			cleanup,
+		const grants = new TickWrites(t, caches, kindItem, (name) =>
+			makeTargetOf(kindTable(), workspaceKinds.value, interfaces.value, name),
 		);
-		// The grants a kind cannot read, reported once each for this object's life.
-		const reported = new Set<string>();
-		// The things whose config their member's code can't read, by the declaration reported (version/fingerprint):
-		// once each, forgotten with the thing (a thing's permanent deletion drops its entry).
-		const reportedUnreadable = new Map<string, string>();
-		// Set by `open`, before the store goes live: its own members (writes, the picker, `answerOf`) run only once
-		// live, so they read it set (`index!`); the handles other objects call may come before, so they ask
-		// (`index?.`).
-		let index: AccessIndex | undefined;
-		// Opened before the store goes live: Pi and the owner's person exist from the first start on, each made once (a
-		// start after the first writes nothing); the index works under the attempt's own context. Closed with the
-		// attempt: its watchers attach to the next attempt's index.
+		const treeKinds: TreeKinds = { kind: kindOf, find: kindItem, workspaceKind };
+		const tree = new TreeWrites(t, caches, treeKinds, grants, cleanup);
+		// A make still to run `made` holds its subtree's archive back (set once the make jobs are declared, below).
+		const archive = new ArchiveWrites(t, caches, (workspaces, things) => pendingRun.makingIn(workspaces, things));
+		const invites = new InviteWrites(t, caches, tree, people);
+		const marksRegistry = self.registry(ThingMarks);
+		const selectionsRegistry = self.registry(Selections);
+		const marks = new MarkWrites(t, () => marksRegistry.value);
+		// Each kind's summary in use, judged against the form recorded for the kind.
+		const summaries = new Summaries(caches.forms);
+		// Each kind as registered now, recorded where its row differs (one commit: the summary form followed and the
+		// ticks).
+		const forms = new FormRecorder(
+			caches.forms,
+			(kind) => summaries.followed(kind),
+			(rows, ctx) =>
+				self.tx(async (tx) => {
+					for (const row of rows) tx.put(t.kindForms, row);
+				}, ctx),
+		);
+		// Every registered kind's declared summary now, judged, and every registered kind recorded as it is now (the
+		// views reading summaries resolve again if one in use changed). Answers the kinds whose summary in use changed.
+		const notifySummaries = (ctx: Context): readonly string[] => {
+			const declared = new Map<string, SummaryDeclaration>();
+			for (const [name, { value }] of kinds.value)
+				if (value.summary !== undefined) declared.set(name, value.summary);
+			for (const [name, { value }] of workspaceKinds.value) {
+				if (value.summary !== undefined) declared.set(name, value.summary);
+			}
+			const changed = summaries.notify(declared, ctx);
+			forms.record(kinds.value, new Set([...kinds.value.keys(), ...summaries.followedKinds()]), ctx);
+			return changed;
+		};
+		// A kind's summary as its registry declares it now.
+		const declaredKind = (name: string) => kinds.value.get(name)?.value ?? workspaceKinds.value.get(name)?.value;
+		const facts = new RowFacts(
+			t,
+			caches,
+			{
+				of: (name) => (kinds.value.has(name) ? "thing" : workspaceKinds.value.has(name) ? "workspace" : undefined),
+				declared: (name) => declaredKind(name)?.summary,
+			},
+			summaries,
+		);
+		// A caller-checked write's check: the access rules over the caches through its step (`checks.ts`).
+		const checks = new Checks(caches, {
+			kinds: () => kinds.value,
+			workspaceKinds: () => workspaceKinds.value,
+			interfaces: () => interfaces.value,
+			// A check runs in a write's commit, so once the store is live.
+			context: () => live!,
+		});
+		// The World follows every commit that changed its caches, inside it (once `open` made it; the load is no
+		// commit).
+		self.subscribeCommit((commit) => world?.apply(commit));
+		// Set by `open`, before the store goes live: its own members (writes, `answerOf`) run only once
+		// live, so they read it set (`world!`); the handles other objects call may come before, so they ask
+		// (`world?.`).
+		let world: World | undefined;
+		// Opened before the store goes live (its caches loaded): Pi and the owner's person exist from the first start
+		// on, each made once (a start after the first writes nothing); the World works under the attempt's own context.
+		// Closed with the attempt: its watchers attach to the next attempt's World.
 		self.open(
 			async (ctx) => {
+				const catalog = () => catalogOf(kindTable(), workspaceKinds.value, ownerTable());
+				world = new World(
+					caches,
+					{
+						kinds: kindsNow,
+						catalog,
+						marks: () => marksRegistry.value,
+						summaries,
+						selections: () => selectionsRegistry.value,
+						// At the store's turn: the caches and the World's memos are those of every earlier commit.
+						archived: (source, started) =>
+							self.tx(async (tx) => {
+								started();
+								return archivedRows(tx, t, world!.listReads(), source);
+							}, ctx),
+					},
+					ctx,
+				);
 				await self.tx(async (tx) => {
 					await people.ensureOwner(tx, runtime.value.machine.user);
 					return tree.ensurePi(tx);
 				}, ctx);
-				const catalog = () => catalogOf(kindTable(), members.value);
-				index = new AccessIndex(readerOf(q, kindsNow, reported), kindsNow, catalog, ctx);
-				return index;
+				return world;
 			},
 			(opened) => opened.close(),
 		);
-		// Only `open`, `attach` and `answer` reach admissions, and a family's things' config (its read, its checked
-		// write and the newer one's report): other writes and the index's other operations stay the store's.
+		// Only `open`, `attach` and `answer` reach admissions: writes and the World's other operations stay the
+		// store's.
 		self.contribute(AccessHandles, {
 			get open() {
-				return index?.open === true;
+				return world?.open === true;
 			},
-			attach: async (workspace, caller, observer, ctx) => index?.attach(workspace, caller, observer, ctx),
-			answer: async (workspace, thing, caller, ctx) => index?.answer(workspace, thing, caller, ctx),
-			group: async (group, caller, observer, ctx) => index?.attachGroup(group, caller, observer, ctx),
-			config: async (thing, ctx) => (await q.configs.one.page({ thing }, 1, ctx)).items[0],
-			setConfig: (args, ctx) => write((tx, touched) => tree.setConfig(tx, touched, args), ctx),
-			reportUnreadable: (thing, familyMember, written, installed) => {
-				const key = `${written.version}/${written.fingerprint}`;
-				if (reportedUnreadable.get(thing) === key) return;
-				reportedUnreadable.set(thing, key);
-				reportError(
-					`things: ${unreadableWhy(thing, familyMember, written, installed)}: it counts as not installed`,
-					undefined,
-					live ?? BACKGROUND_CONTEXT,
-				);
-			},
+			attach: async (workspace, caller, observer) => world?.attach(workspace, caller, observer),
+			answer: async (workspace, thing, caller) => world?.answerNow(workspace, thing, caller),
+			group: async (group, caller, observer) => world?.attachGroup(group, caller, observer),
+			rows: async (source, observer) => world?.attachList(source, observer),
+			agents: async (source, after, count) => world?.agents(source, after, count),
+			value: async (source, observer) => world?.attachValue(source, observer),
+			view: async (source, observer) => world?.attachView(source, observer),
+			children: async (source, observer) => world?.attachChildren(source, observer),
+			descendants: async (source, observer) => world?.attachDescendants(source, observer),
+			onPath: async (workspace, asker, observer) => world?.attachOnPath(workspace, asker, observer),
+			line: async (workspace, observer) => world?.attachLine(workspace, observer),
+			// Asked only once the handle is open: the World exists then.
+			pi: () => world!.pi,
+			archived: async (source, observer) => world?.attachArchived(source, observer),
 		});
 		// The store's own context while it is live: what effects after a commit and a kind's one thing run under.
 		let live: Ctx<P4Principal> | undefined;
 		/**
-		 * One write: its transaction under `ctx`, one at a time with the index's work (`AccessIndex.commit`), which
-		 * follows it before the write answers; then its effects (the file's head).
+		 * One write: its transaction under `ctx`, its check (when given) decided in its commit step, the World
+		 * following the commit before the write answers; then its effects (the file's head).
 		 */
 		const write = async <R>(
 			fn: (tx: Tx, changes: Changes) => Promise<R>,
 			ctx: Context,
-			checked?: Checked<R>,
+			checked?: Checked,
 		): Promise<R> => {
 			const retired: Retired[] = [];
 			const signedOut: string[] = [];
-			const transaction = (touched: Touched) =>
-				self.tx(async (tx) => {
-					const retiring: Retiring = {
-						sources: new Set(),
-						things: new Set(),
-						groups: new Set(),
-						workspaces: new Set(),
-					};
-					const changes: Changes = { ...touched, retired, signedOut, cut: [], cleared: [], retiring };
-					const result = await fn(tx, changes);
-					// The cleanup's last step, once all the write retires is known: the persons its sources made.
-					await cleanup.settle(tx, changes);
-					// What runs after the commit, started with it: the removed things' delete hooks, the removals of cut
-					// workspaces, the tellings of cleared ones, the removed persons' sign-outs.
-					for (const row of retired) lifecycle.retireIn(tx, row);
-					for (const cut of changes.cut) removal.removeIn(tx, cut);
-					for (const workspace of changes.cleared) removal.goneIn(tx, workspace);
-					if (signedOut.length > 0) signOuts.endIn(tx, signedOut);
-					return result;
-				}, ctx);
-			// The store is live while it writes, so its index opened. A checked write is asked in the same operation.
-			const result =
-				checked === undefined
-					? await index!.commit(transaction)
-					: await index!.commitIf(checked.allowed, transaction, checked.refused);
+			const archivedUnder = new Set<string>();
+			const cut = new Set<string>();
+			const result = await self.tx(async (tx) => {
+				if (checked !== undefined) checks.put(tx, checked);
+				const retiring: Retiring = {
+					sources: new Set(),
+					things: new Set(),
+					groups: new Set(),
+					workspaces: new Set(),
+				};
+				const changes: Changes = {
+					retired,
+					signedOut,
+					cut: [],
+					cleared: [],
+					archivedUnder,
+					retiring,
+				};
+				const result = await fn(tx, changes);
+				// The cleanup's last step, once all the write retires is known: the persons its sources made.
+				await cleanup.settle(tx, changes);
+				// What runs after the commit, started with it: the removed things' delete hooks, the removals of cut
+				// workspaces, the tellings of cleared ones, the removed persons' sign-outs.
+				for (const row of retired) lifecycle.retireIn(tx, row);
+				for (const line of changes.cut) {
+					removal.removeIn(tx, line);
+					cut.add(line.workspace);
+				}
+				for (const workspace of changes.cleared) removal.goneIn(tx, workspace);
+				if (signedOut.length > 0) signOuts.endIn(tx, signedOut);
+				return result;
+			}, ctx);
+			// The archived lists the write changed, which no cache tells: asked now, after its commit.
+			if (archivedUnder.size > 0) world?.archivedChanged(archivedUnder);
+			// A removal's cut ends the `made` of the workspaces it took off their live path: told before it answers.
+			if (cut.size > 0 && live !== undefined)
+				await pendingRun.cut((workspace) => tree.isUnder(workspace, cut), live);
 			// The `made` still pending for what the write removed: aborted, once for all of them.
 			if (retired.length > 0 && live !== undefined) {
 				pendingRun.removed(new Set(retired.map((row) => row.thing)), live);
 			}
 			for (const row of retired) {
-				reportedUnreadable.delete(row.thing);
 				// A kind's one thing is made again at once; a failure is reported where it failed (the next start seeds
 				// it).
 				if (kindTable().get(row.kind)?.value.one !== undefined && live !== undefined)
@@ -238,28 +347,31 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 		const incarnation = () => incarnationOf(live!);
 		const removal = serveRemoval(self, {
 			under: async (pathPrefix, ctx) => (await q.workspaces.under.page({ pathPrefix }, 1, ctx)).items[0]?.workspace,
-			clear: async (workspace, ctx) => {
+			clear: async (workspace, kind, ctx) => {
 				await write(async (tx, changes) => {
-					await tree.clear(tx, changes, workspace);
+					await tree.clear(tx, changes, workspace, kind);
 					return null;
 				}, ctx);
 			},
 			hooks,
-			members,
-			workspaceGoneNames: () => workspaceGoneNames(hooks.value, members.value),
-			workspaceGoneOf: (name) => workspaceGoneOf(hooks.value, members.value, name),
+			workspaceGoneNames: () =>
+				[...hooks.value].filter(([, { value }]) => value.workspaceGone !== undefined).map(([name]) => name),
+			workspaceGoneOf: (kind) => hooks.value.get(kind)?.value.workspaceGone,
 			incarnation,
 		});
 		const lifecycle = serveLifecycle(self, {
 			hooks,
-			members,
-			deleteOf: (row, part) => deleteOf(kinds.value, hooks.value, members.value, row, part),
+			deleteOf: (row) => deleteOf(hooks.value, row),
 			incarnation,
 		});
 		const pendingRun = new PendingMakesRun(self, {
-			exists: async (tx, thing) => (await tx.get(t.things, { thing })) !== undefined,
-			madeNow: (make) => madeOf(kinds.value, hooks.value, members.value, make),
-			changed: (make, ctx) => untilRegistrationChange(hooks, members, make.kind, make.familyMember, ctx),
+			// A workspace's make stands once its line is there; a thing's once its row is.
+			live: (workspace) => tree.isLive(workspace),
+			exists: async (tx, thing) =>
+				(await tx.get(t.things, { thing })) !== undefined ||
+				(await tx.get(t.workspaces, { workspace: thing })) !== undefined,
+			madeNow: (make) => madeOf(kinds.value, workspaceKinds.value, hooks.value, make),
+			changed: (make, ctx) => untilRegistrationChange(hooks, make.kind, ctx),
 			retireIn: (tx, row) => lifecycle.retireIn(tx, row),
 			// Under the store's own context: a cancelled make's request still leaves its cleanup due.
 			retire: (row) => lifecycle.retire(row, live!),
@@ -269,10 +381,11 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 		});
 		const makeStore: MakeStore = {
 			kinds: () => kinds.value,
-			familyMembers: () => members.value,
+			workspaceKinds: () => workspaceKinds.value,
 			hooks: () => hooks.value,
 			write: (fn, ctx, checked) => write(fn, ctx, checked),
-			makes: async (workspace, caller, ctx) => (await index!.answer(workspace, workspace, caller, ctx))?.makes ?? [],
+			makes: async (workspace, caller) => world!.answerNow(workspace, workspace, caller)?.makes ?? [],
+			offered: modelOffered(() => runtime.value.host),
 			tree,
 			pending: pendingRun,
 		};
@@ -284,100 +397,171 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 		const signOuts = serveSignOuts(self, { signOuts: signOutsRegistry, incarnation });
 		self.onLive(async (ctx) => {
 			live = ctx;
+			world?.views.redeclaredFor(notifySummaries(ctx));
 			await seeding.all(ctx);
 		});
-		// A plugin loaded, reloaded or removed: the new kinds are installed in the index's queue, ticks read anew,
-		// every loaded workspace read again; a kind's one thing made (a delete waiting for the kind wakes on the registries
-		// itself, in its job).
-		self.on(kinds, async () => {
+		// The kinds and the interfaces' owners now, installed as the World's snapshot; answers whether they changed
+		// (the World then asked every view and resolved its views again).
+		const installKinds = (): boolean => {
 			const snapshot = kinds.value;
-			const install = () => {
-				installed = snapshot;
-				lookup = undefined;
-			};
-			if (index === undefined) install();
-			else await index.kindsChanged(install);
+			const owners = interfaces.value;
+			// The registries tell their value as the store goes live too: the snapshot in use changes nothing.
+			if (snapshot === kindTable() && owners === ownerTable()) return false;
+			installed = snapshot;
+			installedOwners = owners;
+			lookup = undefined;
+			world?.kindsChanged();
+			return true;
+		};
+		// A plugin loaded, reloaded or removed: the summaries judged, the new kinds installed (ticks read anew, every
+		// view asked again, the World's views resolved again); a kind's one thing made (a delete waiting for the kind
+		// wakes on the registries itself, in its job).
+		self.on(kinds, async (_kinds, ctx) => {
+			const summariesChanged = notifySummaries(ctx);
+			if (!installKinds()) world?.views.redeclaredFor(summariesChanged);
 			if (live !== undefined) await seeding.all(live);
 		});
-		// A family member installed: the index's catalog follows it, and a family's one thing of it is made.
-		self.on(members, async () => {
-			await index?.membersChanged();
-			if (live !== undefined) await seeding.all(live);
+		// An interface's owner registered, gone or replaced: what each kind is listed as implementing (answers, the
+		// interfaces' Make offers) follows it, installed as the kinds are.
+		self.on(interfaces, () => {
+			installKinds();
+		});
+		// A mark declared or gone: the views naming marks resolve again.
+		self.on(marksRegistry, () => world?.views.redeclared());
+		self.on(selectionsRegistry, () => world?.selectionsChanged());
+		// A workspace kind registered or gone: its summary judged, the World's catalog follows it (and resolves its
+		// views again).
+		self.on(workspaceKinds, (_kinds, ctx) => {
+			const summariesChanged = notifySummaries(ctx);
+			world?.catalogChanged(summariesChanged);
 		});
 		return {
 			...q,
-			make: (args, ctx) => make(makeStore, args, ctx),
+			make: (args, ctx) => make(makeStore, { ...args, of: "thing" }, ctx),
+			makeWorkspace: (args, ctx) => make(makeStore, { ...args, of: "workspace" }, ctx),
 			link: ({ caller, ...args }, ctx) =>
 				write(
-					(tx, touched) => tree.link(tx, touched, args),
+					(tx) => tree.link(tx, args),
 					ctx,
-					caller === undefined || caller.kind === "server" ? undefined : linkCheck(q, args, caller, ctx),
+					guarded(
+						caller,
+						(c) => linkCheck(args, c),
+						(asks) => linkRefusal(asks.reads, treeKinds, args),
+					),
 				),
-			unlink: (args, ctx) => write((tx, touched) => tree.unlink(tx, touched, args), ctx),
+			unlink: (args, ctx) => write((tx, changes) => tree.unlink(tx, changes, args), ctx),
 			move: ({ caller, ...args }, ctx) =>
 				write(
-					(tx, touched) => tree.move(tx, touched, args),
+					(tx) => tree.move(tx, args),
 					ctx,
-					caller === undefined || caller.kind === "server" ? undefined : moveCheck(q, args, caller, ctx),
+					guarded(
+						caller,
+						(c) => moveCheck(args, c),
+						(asks) => moveRefusal(asks.reads, treeKinds, args),
+					),
 				),
-			setArchived: ({ caller, ...args }, ctx) =>
-				write(
-					(tx, touched) => tree.setArchived(tx, touched, args),
+			setArchived: ({ caller, archived, ...args }, ctx) => {
+				const permission = permitted(caller, (c) => linkHereCheck(args.parent, c));
+				const check = (tx: Tx) => (checked: Checked) => checks.put(tx, checked);
+				return write(
+					(tx, changes) =>
+						archived
+							? archive.archive(tx, args, permission, check(tx), changes)
+							: archive.restore(tx, args, permission, check(tx), changes),
 					ctx,
-					caller === undefined || caller.kind === "server" ? undefined : linkHere(args.parent, caller, ctx),
-				),
+				);
+			},
 			archivedOf: ({ workspaces }, ctx) => archivedOf(q, workspaces, ctx),
 			madePending: pendingRun.madePending(self),
-			rename: ({ thing, name }, ctx) => write((tx, touched) => tree.rename(tx, touched, thing, name), ctx),
+			rename: ({ thing, name }, ctx) => write((tx) => tree.rename(tx, thing, name), ctx),
 			setView: ({ thing, view }, ctx) => write((tx) => tree.setView(tx, thing, view), ctx),
-			setConfig: (args, ctx) => write((tx, touched) => tree.setConfig(tx, touched, args), ctx),
+			renameWorkspace: ({ parent, workspace, name }, ctx) =>
+				write((tx) => tree.renameWorkspace(tx, workspace, name), ctx, {
+					structure: (asks) => liveBelowRefusal(asks.reads, parent, workspace),
+				}),
+			setWorkspaceView: ({ parent, workspace, view }, ctx) =>
+				write((tx) => tree.setWorkspaceView(tx, workspace, view), ctx, {
+					structure: (asks) => liveBelowRefusal(asks.reads, parent, workspace),
+				}),
 			removeWorkspace: async ({ workspace }, ctx) => {
-				await write((tx, touched) => tree.cut(tx, touched, workspace), ctx);
+				await write((tx, changes) => tree.cut(tx, changes, workspace), ctx);
 				return null;
 			},
-			setSwitch: (args, ctx) => write((tx, touched) => tree.setSwitch(tx, touched, args), ctx),
-			setDefaults: (args, ctx) => write((tx, touched) => tree.setDefaults(tx, touched, args), ctx),
-			setTicks: ({ source, ticks: rows }, ctx) =>
-				write((tx, touched) => grants.setTicks(tx, touched, source, rows), ctx),
-			setTick: (args, ctx) => write((tx, touched) => grants.setTick(tx, touched, args), ctx),
+			setSwitch: (args, ctx) => write((tx) => tree.setSwitch(tx, args), ctx),
+			setDefaults: (args, ctx) => write((tx) => tree.setDefaults(tx, args), ctx),
+			setDefaultApp: ({ app }, ctx) =>
+				write(async (tx) => {
+					tx.put(t.home, { mark: HOME, app });
+					return null;
+				}, ctx),
+			setTicks: ({ source, ticks: rows }, ctx) => write((tx) => grants.setTicks(tx, source, rows), ctx),
+			setTick: ({ caller, ...args }, ctx) =>
+				write(
+					(tx) => grants.setTick(tx, args, grants.cellOf(caches, args)),
+					ctx,
+					// A workspace's own cell is given by Manage ticks there (the method's tick): nothing to see first.
+					guarded(
+						args.thing === args.workspace ? undefined : caller,
+						() => hereCheck(args),
+						(asks) => {
+							const cell = grants.cellOf(asks.reads, args);
+							if (cell.kind === "refused") throw cell.error;
+						},
+					),
+				),
 			putParty: ({ caller, ...args }, ctx) =>
 				write(
-					(tx, touched) => tree.putParty(tx, touched, args),
+					async (tx) => tree.putIn(tx, args),
 					ctx,
-					caller === undefined || caller.kind === "server"
-						? undefined
-						: offered(q, { workspace: args.workspace, caller, party: args.party }, ctx),
+					guarded(
+						caller,
+						(c) => offerCheck({ workspace: args.workspace, caller: c, party: args.party }),
+						(asks) => putPartyRefusal(asks.reads, args),
+					),
 				),
-			removeParty: (args, ctx) => write(async (tx, touched) => tree.removeParty(tx, touched, args), ctx),
+			removeParty: (args, ctx) => write(async (tx) => tree.removeParty(tx, args), ctx),
 			createPerson: (args, ctx) => write((tx) => people.createPerson(tx, args), ctx),
+			renamePerson: (args, ctx) => write((tx) => people.renamePerson(tx, args), ctx),
 			makeGroup: (args, ctx) => write((tx) => people.makeGroup(tx, args), ctx),
 			makeWorkspaceGroup: ({ workspace, name, source }, ctx) =>
-				write(async (tx, touched) => {
-					await tree.mustBeWorkspace(tx, workspace);
+				write(async (tx) => {
+					tree.mustBeWorkspace(workspace);
 					const group = await people.makeGroup(tx, {
 						name,
 						managedBy: { kind: "workspace", workspace },
 						outside: false,
 					});
-					await tree.putParty(tx, touched, { workspace, party: { kind: "group", group }, source });
+					tree.putParty(tx, { workspace, party: { kind: "group", group }, source });
 					return group;
 				}, ctx),
 			addToGroup: ({ caller, ...args }, ctx) =>
 				write(
-					(tx, touched) => people.addToGroup(tx, touched, args),
+					async (tx) => people.addToGroup(tx, args),
 					ctx,
-					caller === undefined || caller.kind === "server"
-						? undefined
-						: offered(q, { caller, party: { kind: "person", person: args.person } }, ctx),
+					guarded(
+						caller,
+						(c) => offerCheck({ caller: c, party: { kind: "person", person: args.person } }),
+						(asks) => addToGroupRefusal(asks.reads, args),
+					),
 				),
-			picker: async ({ workspace, caller, query: text }, ctx) => {
-				const offeredNow: Offered = (at, candidates, who, context) => index!.offered(at, candidates, who, context);
-				const keys = await offeredTo(q, offeredNow, { workspace, caller }, ctx);
-				return namesOf(q, keys, text, ctx);
-			},
-			setProviderGroups: (args, ctx) => write((tx, touched) => people.setProviderGroups(tx, touched, args), ctx),
-			removeFromGroup: (args, ctx) => write((tx, touched) => people.removeFromGroup(tx, touched, args), ctx),
-			removeMember: (args, ctx) => write((tx, touched) => people.removeMember(tx, touched, args), ctx),
+			createInvite: ({ caller, ...args }, ctx) =>
+				write(
+					(tx) => invites.create(tx, args),
+					ctx,
+					guarded(
+						caller,
+						(c) => makeCheck(args.group, c),
+						(asks) => inviteRefusal(asks.reads, args),
+					),
+				),
+			redeemInvite: ({ link, person }, ctx) =>
+				write((tx) => invites.redeem(tx, link, person, (checked) => checks.put(tx, checked)), ctx).catch(
+					refusedRedemption,
+				),
+			spendInvite: ({ link, person }, ctx) => write((tx) => invites.spend(tx, link, person), ctx),
+			setProviderGroups: (args, ctx) => write((tx) => people.setProviderGroups(tx, args), ctx),
+			removeFromGroup: (args, ctx) => write((tx) => people.removeFromGroup(tx, args), ctx),
+			removeMember: (args, ctx) => write((tx) => people.removeMember(tx, args), ctx),
 			machineOwner: async (_args, ctx) => {
 				const marked = (await t.owner.get({ mark: "owner" }, ctx))?.person;
 				const [owner] = marked === undefined ? [] : (await q.persons.one.page({ person: marked }, 1, ctx)).items;
@@ -385,107 +569,37 @@ export function serveStore(host: FacetHost<P4Principal>): void {
 				return { person: owner.person, name: owner.name };
 			},
 			deleteEverythingFrom: ({ source }, ctx) =>
-				write((tx, touched) => cleanup.deleteEverythingFrom(tx, touched, source), ctx),
-			answerOf: async ({ workspace, thing, caller }, ctx) =>
-				(await index!.answer(workspace, thing, callerOfKey(caller), ctx)) ?? null,
+				write((tx, changes) => cleanup.deleteEverythingFrom(tx, changes, source), ctx),
+			answerOf: async ({ workspace, thing, caller }) =>
+				world!.answerNow(workspace, thing, callerOfKey(caller)) ?? null,
+			setFacts: async (args, ctx) => {
+				// A summary is written at its kind's summary in use: the one its registry declares now (none included),
+				// judged first when a plugin's start publishes before the store's registry handler ran (a record it
+				// starts is queued ahead of this write). A write of other facts judges nothing.
+				const declared = declaredKind(args.kind)?.summary;
+				if (args.summary !== undefined && declared !== summaries.of(args.kind)) {
+					if (summaries.judge(args.kind, declared, live!)) world?.views.redeclaredFor([args.kind]);
+					forms.record(kinds.value, [args.kind], live!);
+				}
+				return write((tx) => facts.set(tx, args, declared), ctx);
+			},
+			setMark: ({ person, workspace, ...args }, ctx) => {
+				// The declaration the set is staged from: its check refuses it if another is declared by its turn.
+				const declared = marks.declared(args.mark);
+				return write(async (tx) => marks.set(tx, { person, ...args }, declared), ctx, {
+					permission: letInCheck(workspace, args.row, { kind: "person", person }),
+					structure: () => marks.refusal(args, declared),
+				});
+			},
 		};
 	});
 }
 
 /**
- * The picker's check, asked in the write's operation: the picker offers `caller` the party there; refused with
- * `notOffered`.
- */
-function offered(
-	q: ReturnType<typeof namedQueries>,
-	{ workspace, caller, party }: { readonly workspace?: string; readonly caller: Caller; readonly party: Party },
-	ctx: Context,
-): Checked<null> {
-	return {
-		allowed: (asks) =>
-			offers(q, asks.offered, { ...(workspace === undefined ? {} : { workspace }), caller, party }, ctx),
-		refused: () => {
-			throw invalid("args", `things: ${partyKey(party)} is not offered to the caller here`, {
-				message: messages.message("notOffered"),
-			});
-		},
-	};
-}
-
-/**
- * Linking's check (target §8, §14 "Linkable"), asked in the write's operation: `thing` linked in a workspace above
- * `workspace` (its path) where `caller` has Link and is let in on the thing, and available in `workspace` (not hidden
- * on its way down); `Workspace.linkThing` is given only with Link here. Refused with `mayNotLink`. Only the workspaces
- * above are asked, one keyed read of the link each (the line's depth), never the thing's other links.
- */
-function linkCheck(
-	q: ReturnType<typeof namedQueries>,
-	{ workspace, thing }: { readonly workspace: string; readonly thing: string },
-	caller: Caller,
-	ctx: Context,
-): Checked<null> {
-	return {
-		allowed: async (asks) => {
-			const [line] = await readAll(q.workspaces.one, { workspace }, ctx);
-			if (line === undefined || !(await asks.available(workspace, thing, ctx))) return false;
-			for (const at of line.path.slice(0, -1)) {
-				if ((await readAll(q.links.one, { workspace: at, thing }, ctx)).length === 0) continue;
-				const there = await asks.answer(at, at, caller, ctx);
-				if (there?.ticks.includes("link") === true && (await asks.answer(at, thing, caller, ctx)) !== undefined)
-					return true;
-			}
-			return false;
-		},
-		refused: () => {
-			throw invalid("args", `things: no Link where ${thing} comes from above`, {
-				message: messages.message("mayNotLink"),
-			});
-		},
-	};
-}
-
-/**
- * Moving's check (target §8, `moveThing`), asked in the write's operation: Link in `workspace` and in `from`, the
- * caller let in on `thing` at `from`, and, when `from` is above `workspace` (on its path, keyed: O(depth)), the thing
- * available in `workspace` (not hidden on its way down). Refused with `mayNotMove`.
- */
-function moveCheck(
-	q: ReturnType<typeof namedQueries>,
-	{ workspace, from, thing }: { readonly workspace: string; readonly from: string; readonly thing: string },
-	caller: Caller,
-	ctx: Context,
-): Checked<null> {
-	return {
-		allowed: async (asks) => {
-			const link = async (at: string) => (await asks.answer(at, at, caller, ctx))?.ticks.includes("link") === true;
-			if (!(await link(workspace)) || !(await link(from))) return false;
-			if ((await asks.answer(from, thing, caller, ctx)) === undefined) return false;
-			const [line] = await readAll(q.workspaces.one, { workspace }, ctx);
-			return line !== undefined && (!line.path.includes(from) || (await asks.available(workspace, thing, ctx)));
-		},
-		refused: () => {
-			throw invalid("args", `things: no Link where ${thing} is and here`, {
-				message: messages.message("mayNotMove"),
-			});
-		},
-	};
-}
-
-/** Link in `workspace` for `caller`, asked in the write's operation (archiving a workspace right below, target §8). */
-function linkHere<R>(workspace: string, caller: Caller, ctx: Context): Checked<R> {
-	return {
-		allowed: async (asks) => (await asks.answer(workspace, workspace, caller, ctx))?.ticks.includes("link") === true,
-		refused: () => {
-			throw forbidden(`things: no Link in ${workspace}`, { message: messages.message("notGiven") });
-		},
-	};
-}
-
-/**
- * Whether each of `workspaces` is archived now (target §8): its line's own mark, else one of its path's ancestors'.
- * Two keyed reads (the lines, then the ancestors they name), never the access index; ids of no workspace are left out,
- * and so are those below a removed workspace (a removal cuts a subtree's top line at once and sweeps the lines below
- * later: such a line is no workspace any more).
+ * Whether each of `workspaces` is archived now (target §8): its line on disk taken by an archive (a live line's
+ * ancestors are live, so none is archived from above). Two keyed reads (the lines, then the ancestors they name),
+ * never the World; ids of no workspace are left out, and so are those below a removed workspace (a removal cuts a
+ * subtree's top line at once and sweeps the lines below later: such a line is no workspace any more).
  */
 async function archivedOf(
 	q: ReturnType<typeof namedQueries>,
@@ -493,111 +607,84 @@ async function archivedOf(
 	ctx: Context,
 ): Promise<ArchivedOf[]> {
 	const lines = await readAll(q.workspaces.ofIds, { workspaces: [...new Set(workspaces)] }, ctx);
-	const marked = new Map(lines.map(({ workspace, archivedBy }) => [workspace, archivedBy !== null]));
+	const found = new Set(lines.map(({ workspace }) => workspace));
 	const ancestors = new Set<string>();
-	for (const { path } of lines) for (const at of path.slice(0, -1)) if (!marked.has(at)) ancestors.add(at);
+	for (const { path } of lines) for (const at of path.slice(0, -1)) if (!found.has(at)) ancestors.add(at);
 	if (ancestors.size > 0) {
-		for (const { workspace, archivedBy } of await readAll(q.workspaces.ofIds, { workspaces: [...ancestors] }, ctx)) {
-			marked.set(workspace, archivedBy !== null);
+		for (const { workspace } of await readAll(q.workspaces.ofIds, { workspaces: [...ancestors] }, ctx)) {
+			found.add(workspace);
 		}
 	}
-	const answers: ArchivedOf[] = [];
-	for (const { workspace, path } of lines) {
-		const above = path.slice(0, -1);
-		if (!above.every((at) => marked.has(at))) continue;
-		const archived =
-			marked.get(workspace) === true ? "here" : above.some((at) => marked.get(at) === true) ? "above" : "no";
-		answers.push({ workspace, archived });
-	}
-	return answers;
+	return lines
+		.filter(({ path }) => path.slice(0, -1).every((at) => found.has(at)))
+		.map(({ workspace, archivedAt }) => ({ workspace, archived: archivedAt !== 0 }));
 }
 
 /**
- * Whether the `made` hooks of the thing a pending make makes can run now (target §4, §7): `absent` while no plugin
- * registers its kind, or, for a family's thing, no member that reads the declaration it was made under is installed (as
- * a delete waits, `deletesOf`): `made` never runs another declaration's code on it; `unfit` while the code registered
- * can't read the stored input (its `resolved`, else its `input`, refuses it: an upgrade that changed it), so a pending
- * make waits for code that can instead of handing it a value its types don't describe.
+ * Whether the `made` hook of what a pending make makes can run now (target §4, §8): `absent` while no plugin registers
+ * its kind (its hooks); for a thing, `unfit` while the code registered can't read the stored input (its `input` refuses
+ * it: an upgrade that changed it), so a pending make waits for code that can instead of handing it a value its types
+ * don't describe. A workspace's make stores no input: its kind registered is all it waits for.
  */
 function madeOf(
 	kinds: ReadonlyMap<string, TableItem<KindInfo>>,
-	hooks: ReadonlyMap<string, TableItem<ThingHook>>,
-	members: FamilyMembersTable,
-	make: { kind: string; familyMember: string; version: number; fingerprint: string; input: unknown },
+	workspaceKinds: ReadonlyMap<string, TableItem<WorkspaceKindInfo>>,
+	hooks: ReadonlyMap<string, TableItem<KindHook>>,
+	make: { readonly kind: string; readonly made: MadeAs },
 ): MadeNow {
-	const { kind, familyMember, version, fingerprint, input } = make;
-	const own = hooks.get(kind);
-	const info = kinds.get(kind)?.value;
-	if (info === undefined || (own === undefined && kind !== WORKSPACE_KIND)) return ABSENT;
-	const entry = members.get(kind)?.get(familyMember);
-	const compatible = entry !== undefined && fitOf({ version, fingerprint }, declaredOf(entry.value)) !== "other";
-	if (!compatible && info.family === "many") return ABSENT;
-	// A family's members are declared with its helpers: their data has an input and perhaps a resolved schema.
-	const data = entry?.value.data as { readonly input: Schema; readonly resolved?: Schema } | undefined;
-	const reason = checkValue(data === undefined ? info.input : (data.resolved ?? data.input), input);
-	if (reason !== undefined) return { kind: "unfit", reason };
-	// A family's members are declared with its helpers: their server part has the hooks.
-	const member = entry?.value.part as ServerHooks<unknown> | undefined;
-	return { kind: "ready", hooks: { kind: own?.value.made, member: member?.made } };
+	const own = hooks.get(make.kind)?.value;
+	if (own === undefined) return ABSENT;
+	switch (make.made.of) {
+		case "workspace":
+			return workspaceKinds.has(make.kind) ? { kind: "ready", made: own.made } : ABSENT;
+		case "thing": {
+			const schema = kinds.get(make.kind)?.value.input;
+			if (schema === undefined) return ABSENT;
+			const reason = checkValue(schema, make.made.input);
+			if (reason !== undefined) return { kind: "unfit", reason };
+			return { kind: "ready", made: own.made };
+		}
+	}
 }
 
-/** No `made` hooks registered for a pending make (see `madeOf`). */
+/** No `made` hook registered for a pending make (see `madeOf`). */
 const ABSENT: MadeNow = { kind: "absent" };
 
 /**
- * What clears `row`'s part `part` as registered now: its `deleted` hook, or none; a wait while no plugin registers the
- * kind, or, for a family's thing, no member at the thing's version or newer is installed (target §7: the delete waits
- * whole, so its hooks run in order, by code that knows what the thing holds, once a compatible member is back). Looked
- * up at each call, never kept across an await (Chord §17: a contribution may end meanwhile).
+ * What clears removed `row` as registered now: its kind's `deleted` hook, or none; a wait while no plugin registers its
+ * kind. Looked up at each call, never kept across an await (Chord §17: a contribution may end meanwhile).
  */
-function deleteOf(
-	kinds: ReadonlyMap<string, TableItem<KindInfo>>,
-	hooks: ReadonlyMap<string, TableItem<ThingHook>>,
-	members: FamilyMembersTable,
-	{ kind, familyMember, memberVersion, memberFingerprint }: RetireArgs,
-	part: HookPart,
-): DeleteOf {
-	const own = hooks.get(kind);
-	if (own === undefined && kind !== WORKSPACE_KIND) return WAIT;
-	const entry = members.get(kind)?.get(familyMember);
-	const written = { version: memberVersion, fingerprint: memberFingerprint };
-	const compatible = entry !== undefined && fitOf(written, declaredOf(entry.value)) !== "other";
-	if (!compatible && kinds.get(kind)?.value.family === "many") return WAIT;
-	// A family's members are declared with its helpers: their server part has the hooks.
-	const deleted =
-		part === "member" ? (entry?.value.part as ServerHooks<unknown> | undefined)?.deleted : own?.value.deleted;
-	return deleted === undefined ? NONE : { kind: "hook", deleted };
+function deleteOf(hooks: ReadonlyMap<string, TableItem<KindHook>>, { kind }: RetireArgs): DeleteOf {
+	const own = hooks.get(kind)?.value;
+	if (own === undefined) return WAIT;
+	return own.deleted === undefined ? NONE : { kind: "hook", deleted: own.deleted };
 }
 
-/** A part without a hook, and one waiting for its kind or member (`DeleteOf`). */
+/** A kind without a hook, and one waiting for its kind (`DeleteOf`). */
 const NONE: DeleteOf = { kind: "none" };
 const WAIT: DeleteOf = { kind: "wait" };
 
-/** Who gives a `workspaceGone` now: each registered kind and family member with one. */
-function workspaceGoneNames(hooks: ReadonlyMap<string, TableItem<ThingHook>>, members: FamilyMembersTable): Told[] {
-	const names: Told[] = [];
-	for (const [name, { value }] of hooks) if (value.workspaceGone !== undefined) names.push({ kind: "kind", name });
-	for (const [family, byName] of members) {
-		for (const [member, { value }] of byName) {
-			// A family's members are declared with its helpers: their server part has the hooks.
-			if ((value.part as ServerHooks<unknown>).workspaceGone !== undefined) {
-				names.push({ kind: "member", family, member });
-			}
-		}
-	}
-	return names;
+/**
+ * Whom Make tick `@make:<name>` names (a thing kind, a workspace kind, or an interface: one name space), as the tick
+ * writes check it: a kind's `makers`, or an interface (every kind of it, each capped by its own); `undefined` for a
+ * name nobody registers now.
+ */
+function makeTargetOf(
+	kinds: ReadonlyMap<string, TableItem<KindInfo>>,
+	workspaceKinds: ReadonlyMap<string, TableItem<WorkspaceKindInfo>>,
+	interfaces: ReadonlyMap<string, unknown>,
+	name: string,
+): MakeTarget | undefined {
+	const kind = kinds.get(name)?.value ?? workspaceKinds.get(name)?.value;
+	if (kind !== undefined) return { kind: "makers", makers: kind.makers };
+	// An interface its owner registers, or one a registered kind implements (its owner not installed: a tick write,
+	// rare).
+	const implemented = interfaces.has(name) || [...kinds.values()].some(({ value }) => value.interface?.name === name);
+	return implemented ? INTERFACE_TARGET : undefined;
 }
 
-/** The `workspaceGone` `told` (a `workspaceGoneNames` entry) gives now, if it still does. */
-function workspaceGoneOf(
-	hooks: ReadonlyMap<string, TableItem<ThingHook>>,
-	members: FamilyMembersTable,
-	told: Told,
-): NonNullable<ServerHooks<unknown>["workspaceGone"]> | undefined {
-	if (told.kind === "kind") return hooks.get(told.name)?.value.workspaceGone;
-	const part = members.get(told.family)?.get(told.member)?.value.part as ServerHooks<unknown> | undefined;
-	return part?.workspaceGone;
-}
+/** An interface's Make tick's target (see `makeTargetOf`). */
+const INTERFACE_TARGET: MakeTarget = { kind: "interface" };
 
 /** Every named query of the store, each with the index its condition and order search. */
 function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
@@ -605,12 +692,9 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 		things: self.queries(
 			t.things,
 			{
-				map: ({ thing, kind, familyMember, version, fingerprint, name, view, madeBy, madeAt, linkCount }) => ({
+				map: ({ thing, kind, name, view, madeBy, madeAt, linkCount }) => ({
 					thing,
 					kind,
-					familyMember,
-					version,
-					fingerprint,
 					name,
 					view,
 					madeBy,
@@ -628,70 +712,39 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 					query(Things).where((r) => and(eq(r.madeByKey, sourceKey), eq(r.kind, kind))),
 			},
 		),
-		configs: self.queries(
-			t.things,
-			{
-				map: ({ thing, kind, familyMember, version, fingerprint, config }) => ({
-					thing,
-					kind,
-					familyMember,
-					version,
-					fingerprint,
-					config,
-				}),
-				reads: ["thing", "kind", "familyMember", "version", "fingerprint", "config"],
-			},
-			{
-				// The key.
-				one: ({ thing }: { thing: string }) => query(Things).where((r) => eq(r.thing, thing)),
-			},
-		),
 		workspaces: self.queries(
 			t.workspaces,
 			{
-				// The joined set is `ThingColumns`: its family member, fingerprint and name are strings, its version a
-				// number (a line whose thing is gone: "" and 0).
-				map: (
-					{ workspace, parent, showsThings, showsPeople, path, pathText, archivedAt, archivedBy },
-					partner,
-				) => ({
+				// A workspace's own line: its kind and name are its own (a workspace is no thing).
+				map: ({ workspace, kind, name, view, parent, showsThings, showsPeople, path, pathText, archivedAt }) => ({
 					workspace,
-					familyMember: (partner.familyMember as string | undefined) ?? "",
-					memberVersion: (partner.version as number | undefined) ?? 0,
-					memberFingerprint: (partner.fingerprint as string | undefined) ?? "",
-					name: (partner.name as string | undefined) ?? "",
+					kind,
+					name,
+					view,
 					parent,
 					showsThings,
 					showsPeople,
 					path,
 					pathText,
 					archivedAt,
-					archivedBy,
 				}),
 			},
 			{
-				// The key; joined with its thing by key (its family member and name).
-				one: ({ workspace }: { workspace: string }) =>
-					query(Workspaces)
-						.where((w) => eq(w.workspace, workspace))
-						.join(ThingColumns, (w) => ({ thing: w.workspace })),
+				// The key.
+				one: ({ workspace }: { workspace: string }) => query(Workspaces).where((w) => eq(w.workspace, workspace)),
 				// The key, IN: the lines of a set of workspaces (`Things.archivedOf`'s, and their paths' ancestors).
 				ofIds: ({ workspaces }: { workspaces: string[] }) =>
-					query(Workspaces)
-						.where((w) => inArray(w.workspace, workspaces))
-						.join(ThingColumns, (w) => ({ thing: w.workspace })),
+					query(Workspaces).where((w) => inArray(w.workspace, workspaces)),
 				// Index `children`: `parent` fixed, in the order of the key.
 				children: ({ parent }: { parent: string }) =>
 					query(Workspaces)
 						.where((w) => eq(w.parent, parent))
-						.orderBy((w) => w.workspace, "asc")
-						.join(ThingColumns, (w) => ({ thing: w.workspace })),
+						.orderBy((w) => w.workspace, "asc"),
 				// Index `under`: the workspaces whose path text starts with `pathPrefix` (a subtree), in its order.
 				under: ({ pathPrefix }: { pathPrefix: string }) =>
 					query(Workspaces)
 						.where((w) => prefix(w.pathText, pathPrefix))
-						.orderBy((w) => w.pathText, "asc")
-						.join(ThingColumns, (w) => ({ thing: w.workspace })),
+						.orderBy((w) => w.pathText, "asc"),
 			},
 		),
 		links: self.queries(
@@ -703,9 +756,6 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 					workspace,
 					thing,
 					kind: of,
-					familyMember: partner.familyMember as string,
-					memberVersion: partner.version as number,
-					memberFingerprint: partner.fingerprint as string,
 					name: partner.name as string,
 					linkCount: partner.linkCount as number,
 				}),
@@ -735,9 +785,11 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 				// The key's prefix.
 				here: ({ workspace }: { workspace: string }) =>
 					query(WorkspaceMembers).where((m) => eq(m.workspace, workspace)),
-				// Index `by_party`: where a party is put in.
+				// Index `archived_party`, in its order: where a party is put in, the live rows first.
 				where: ({ partyKey }: { partyKey: string }) =>
-					query(WorkspaceMembers).where((m) => eq(m.partyKey, partyKey)),
+					query(WorkspaceMembers)
+						.where((m) => eq(m.partyKey, partyKey))
+						.orderBy((m) => m.archivedAt, "asc"),
 			},
 		),
 		switches: self.queries(
@@ -751,11 +803,10 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 		ticks: self.queries(
 			t.ticks,
 			{
-				map: ({ workspace, thing, party, source, tick, gives, version }, partner) => ({
+				map: ({ workspace, thing, kind, party, source, tick, gives, version }) => ({
 					workspace,
 					thing,
-					// The joined set is `ThingColumns`: its `kind` is a string.
-					kind: partner.kind as string,
+					kind,
 					version,
 					party,
 					source,
@@ -764,11 +815,8 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 				}),
 			},
 			{
-				// The key's prefix; each joined with its thing by key (its kind).
-				here: ({ workspace }: { workspace: string }) =>
-					query(TickRows)
-						.where((g) => eq(g.workspace, workspace))
-						.join(ThingColumns, (g) => ({ thing: g.thing })),
+				// The key's prefix: the rows written here, on things and on the workspace itself (item 88).
+				here: ({ workspace }: { workspace: string }) => query(TickRows).where((g) => eq(g.workspace, workspace)),
 			},
 		),
 		persons: self.queries(
@@ -807,7 +855,7 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 			t.groupMembers,
 			{
 				// What `Group.members` shows, as is (the joined set is `PersonColumns`: its `name` is a string).
-				map: ({ person, source }, partner) => ({ person, name: partner.name as string, source }),
+				map: ({ person, source }, partner) => ({ id: person, name: partner.name as string, source }),
 			},
 			{
 				// The key's prefix, in its order (person, then source); each joined with its person by key.
@@ -815,6 +863,25 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 					query(GroupMembers)
 						.where((m) => eq(m.group, group))
 						.join(PersonColumns, (m) => ({ person: m.person })),
+			},
+		),
+		personGroups: self.queries(
+			t.groupMembers,
+			{
+				// What `Person.groups` shows (the joined set is `GroupColumns`: its `name` and `managedByKey` are strings).
+				map: ({ group, source }, partner) => ({
+					id: group,
+					name: partner.name as string,
+					managedBy: managedByOf(partner.managedByKey as string),
+					source,
+				}),
+			},
+			{
+				// Index `by_person`, then the key; each joined with its group by key.
+				ofPerson: ({ person }: { person: string }) =>
+					query(GroupMembers)
+						.where((m) => eq(m.person, person))
+						.join(GroupColumns, (m) => ({ group: m.group })),
 			},
 		),
 		groupMembers: self.queries(
@@ -834,6 +901,14 @@ function namedQueries(self: StoreSelf<P4Principal>, t: Tables) {
 					query(GroupMembers)
 						.where((m) => and(eq(m.group, group), eq(m.person, person)))
 						.join(GroupColumns, (m) => ({ group: m.group })),
+			},
+		),
+		home: self.queries(
+			t.home,
+			{ map: ({ app }) => ({ app }), reads: ["app"] },
+			{
+				// The key: the one row.
+				one: (_args: Record<never, never>) => query(HomeMark).where((h) => eq(h.mark, HOME)),
 			},
 		),
 	};

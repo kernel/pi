@@ -38,7 +38,7 @@ import {
 import { ChordError, isChordError, type MessageData, PluginError, type Principal } from "../src/data/index.ts";
 import { PROTOCOL_VERSION } from "../src/data/internal.ts";
 import type { Op } from "../src/delta/index.ts";
-import { defineState } from "../src/documents/index.ts";
+import { defineDocument } from "../src/documents/index.ts";
 import type { Attempt } from "../src/host/attempt.ts";
 import {
 	allow,
@@ -86,7 +86,7 @@ import { evolveTable } from "../src/store/table-evolve.ts";
 import { TableHandle, type TableOwner } from "../src/store/table-handle.ts";
 import { prepareTables } from "../src/store/table-migration.ts";
 import type { NativeWatchHandle, Watchable, WatchCall, WatchHandle } from "../src/watch.ts";
-import { compileCounting } from "./sqlite/helpers.ts";
+import { compileCounting, listCounting, visitCounting } from "./sqlite/helpers.ts";
 
 /** Counts of the `chord.data.*` counters. */
 export type Counts = { walks: number; validations: number; compilations: number };
@@ -299,6 +299,25 @@ export async function compileCountingStore(options?: {
 }): Promise<{ readonly store: ChordStore; compiles(): number }> {
 	const { db, compiles } = compileCounting();
 	return { store: await openStore(sqliteBackend(db), BACKGROUND_CONTEXT, options), compiles };
+}
+
+/**
+ * A store on a `:memory:` facade counting the list values its reads bind (`sqlite/helpers.ts`' `listCounting`): a read
+ * naming n values binds n at every page.
+ */
+export async function listCountingStore(): Promise<{ readonly store: ChordStore; listed(): number }> {
+	const { db, listed } = listCounting();
+	return { store: await openStore(sqliteBackend(db), BACKGROUND_CONTEXT), listed };
+}
+
+/**
+ * A store on a `:memory:` facade counting the rows its reads' own-table loops reach (`sqlite/helpers.ts`'
+ * `visitCounting`): a page that seeks to its cursor reaches its rows, one that tests the cursor row by row every row
+ * before it again.
+ */
+export async function visitCountingStore(): Promise<{ readonly store: ChordStore; visits(): number }> {
+	const { db, visits } = visitCounting();
+	return { store: await openStore(sqliteBackend(db), BACKGROUND_CONTEXT), visits };
 }
 
 /** A statement of the Node facade's transactions a test can make fail. */
@@ -735,7 +754,7 @@ export const PlacedNotes = remote("app.placed-notes", {
 	...NOTES_MEMBERS,
 });
 
-const NotesDoc = defineState("notes", {
+const NotesDoc = defineDocument("notes", {
 	schema: obj({ list: arr(obj({ text: str() })) }),
 	version: 1,
 	initial: () => ({ list: [] }),
@@ -762,7 +781,7 @@ export function serveNotes(
 ): NotesProbe {
 	const probe: NotesProbe = { waits: [], factories: [] };
 	host.serve(NoteStore, (_, self) => {
-		const doc = self.state(NotesDoc);
+		const doc = self.document(NotesDoc);
 		return {
 			list: self.derive([doc], ([d]) => d.list),
 			add: async ({ text }, ctx) => {
@@ -857,7 +876,7 @@ export function serveMatch(h: FacetHost<TestPrincipal>, probe: MatchProbe): void
 }
 
 /** Event tickers on one host (decision "Events: fire-and-forget members"). */
-const TickerCounter = defineState("ticker-counter", {
+const TickerCounter = defineDocument("ticker-counter", {
 	schema: obj({ n: int() }),
 	version: 1,
 	initial: () => ({ n: 0 }),
@@ -896,7 +915,7 @@ export type TickerProbe = {
 export function serveTickers(h: FacetHost, probe: TickerProbe): void {
 	h.serve(Ticker, (_, self) => {
 		const ticks = self.events<Sample>();
-		const counter = self.state(TickerCounter);
+		const counter = self.document(TickerCounter);
 		probe.sources.push(ticks);
 		probe.selves.push(self);
 		return {

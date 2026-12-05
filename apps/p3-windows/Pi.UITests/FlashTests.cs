@@ -3,9 +3,10 @@
 // the client area where the stand-in page draws nothing are read from the screen as fast as Windows gives them, and
 // every reading is the page's background colour (PageBackground: the window's, the cover's and WebView2's), but for the
 // readings taken before DWM composed the uncloaked window, which show what was behind it (read from the screen before
-// the app started). A reading where another app's window is in front is left out. Windows' own window animation is
-// turned off for the test (Settings, Accessibility, Animation effects), as it fades the window in over the desktop; the
-// test puts the person's settings back.
+// the app started). A reading where another app's window is in front is left out; a run with no reading before the page
+// was shown missed the start and fails. Windows' own window animation is turned off for the test (Settings,
+// Accessibility, Animation effects), as it fades the window in over the desktop; the test puts the person's settings
+// back.
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -27,22 +28,29 @@ public sealed partial class FlashTests
 		using var animation = Settings.NoWindowAnimation();
 		// What is on screen before the app starts: what is behind its window until DWM composed it.
 		using var before = new ScreenSnapshot();
-		var process = Process.Start(PiApp.Executable)!;
-		int id = process.Id;
+		var data = PiApp.NewDataFolder();
+		// The started process is the test's own, from the start (Astra, the Polish re-review); UI Automation gets a
+		// handle of its own, which it disposes with the app.
+		Process? owned = null;
 		try
 		{
-			// UI Automation takes the process over (and disposes it with the app).
-			ReadTheWindowComingOnScreen(process, background, before);
+			owned = Process.Start(PiApp.StartInfo(data))!;
+			ReadTheWindowComingOnScreen(Process.GetProcessById(owned.Id), data, background, before);
 		}
 		finally
 		{
 			// Whatever failed, no app is left for the next test.
-			if (Process.GetProcesses().FirstOrDefault(running => running.Id == id) is { } left) left.Kill();
+			if (owned is { HasExited: false }) owned.Kill();
+			owned?.Dispose();
+			PiApp.RemoveFolder(data);
 		}
 	}
 
-	/// <summary>The readings of <paramref name="process"/>'s window from the moment it is on screen, asserted.</summary>
-	static void ReadTheWindowComingOnScreen(Process process, Rgb background, ScreenSnapshot before)
+	/// <summary>
+	/// The readings of <paramref name="process"/>'s window from the moment it is on screen, asserted;
+	/// <paramref name="data"/>, its WebView2 user data folder.
+	/// </summary>
+	static void ReadTheWindowComingOnScreen(Process process, string data, Rgb background, ScreenSnapshot before)
 	{
 		nint window = 0;
 		var clock = Stopwatch.StartNew();
@@ -57,10 +65,26 @@ public sealed partial class FlashTests
 		// which can take seconds on a busy app, never stop the readings.
 		var points = BlankPoints(window);
 		long shownTicks = 0;
+		// When the last look began that saw the cover still up: a reading done before it was of the covered window.
+		long coverUpTicks = 0;
 		var watching = Task.Run(() =>
 		{
-			var app = PiApp.Attach(process);
-			PiApp.Until(() => "the page shown", () => app.Shown);
+			var app = PiApp.Attach(process, data);
+			try
+			{
+				PiApp.Until(() => "the page shown", () =>
+				{
+					long looked = clock.Elapsed.Ticks;
+					if (app.CoverUp != true) return app.Shown;
+					Interlocked.Exchange(ref coverUpTicks, looked);
+					return false;
+				});
+			}
+			catch
+			{
+				app.Dispose();
+				throw;
+			}
 			Interlocked.Exchange(ref shownTicks, clock.Elapsed.Ticks);
 			return app;
 		});
@@ -88,7 +112,9 @@ public sealed partial class FlashTests
 				// Another app's window in front there (the VM's desktop is shared) shows that window, not this one.
 				var at = new PiApp.Win32Point { X = points[point].X, Y = points[point].Y };
 				if (GetAncestor(WindowFromPoint(at), GA_ROOT) != window) continue;
-				readings.Add((clock.Elapsed - onScreen, point, Read(screen, points[point])));
+				// Timed once read: a reading counts as before a moment only when it was done by then.
+				var color = Read(screen, points[point]);
+				readings.Add((clock.Elapsed - onScreen, point, color));
 				if (shownAt is null && Interlocked.Read(ref shownTicks) is > 0 and var ticks)
 					shownAt = TimeSpan.FromTicks(ticks);
 			}
@@ -108,6 +134,13 @@ public sealed partial class FlashTests
 				(late ? "; late: the window was on screen when found" : ""));
 		Assert.IsTrue(first >= 0, "the page's background never showed");
 		Assert.IsTrue(readings.Count >= 20, $"only {readings.Count} readings: another window covered this one");
+		// The start itself read: a window that covered this one until the page was shown leaves only the finished page's
+		// readings, a run that missed what it tests (Astra, review round 4). A reading done before UI Automation then saw
+		// the cover still up was of the covered window; when UI Automation saw the page shown is no such proof.
+		var coverSeenUp = TimeSpan.FromTicks(Interlocked.Read(ref coverUpTicks)) - onScreen;
+		Assert.IsTrue(
+			readings.Skip(first).Any(reading => reading.At < coverSeenUp),
+			"a missed run: no reading of the window that the cover was seen up after (another window covered it then)");
 		Assert.IsTrue(early.All(reading => Near(reading.Color, behind[reading.Point])),
 			$"before the window's background showed, a reading that is not what was behind it: " +
 				$"{early.FirstOrDefault(reading => !Near(reading.Color, behind[reading.Point]))}");

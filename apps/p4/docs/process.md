@@ -3,8 +3,8 @@
 A package is one part of p4 with one owner (a person) and one Linear issue. The owner's agent builds it. This guide is
 the path from the issue to the nightly.
 
-**The rework items differ.** The items that build p4's foundation (the children of
-[ERNDL-1140 p4: the target API built clean](https://linear.app/earendil/issue/ERNDL-1140)) follow the rework's rules,
+**The rework items differ.** The items that build p4's foundation (the items under
+[ERNDL-702 Area: Services](https://linear.app/earendil/issue/ERNDL-702) labelled `p4`) follow the rework's rules,
 kept by the main session that runs them (`/home/badlogic/AGENTS.md` on the build machine), where they differ from the
 steps below: the plan is the issue's description, rewritten as it changes (not a comment); review findings and reports
 live in files the description links; each range is reviewed by two reviewers (Opus, Astra), round after round until both are clean with every
@@ -110,18 +110,20 @@ the owner then sets `Implementation`.
 Label `Implementation`. The stage ends with the push to main; whoever pushed then sets `Review`.
 
 4. **Build** it as plugins in `apps/p4/plugins/<name>/`, in a git worktree of your own (Git, below), following
-   `chord-practices.md` and `kind-pattern.md`. **Stored data:** until p4's first deploy (p3-base switching from p3 to
-   p4) p4's tables, documents and contracts change in place at version 1; from that deploy stored data survives updates,
-   and a change of a table's or a document's shape is a new version with a migration, tested, a contract's a new
-   version; the migrations are collapsed once before the first release ([ERNDL-1192 A clean first release: collapse
+   `chord-practices.md` and `kind-pattern.md`. **Stored data:** until p4's first lasting deploy (the team's own p4;
+   p4.mariozechner.at, where every landing deploys, is an ephemeral test instance whose data is wiped whenever that is
+   simpler) p4's tables, documents and contracts change in place at version 1; from that deploy stored data survives
+   updates, and a change of a table's or a document's shape is a new version with a migration, tested, a contract's a
+   new version; the migrations are collapsed once before the first release ([ERNDL-1192 A clean first release: collapse
    migrations and reset stored versions to 1](https://linear.app/earendil/issue/ERNDL-1192)). **Base files:** a change
    your package makes in `apps/p4/src/` or the test harness is listed for Mario, each with its problem, example and
    smallest change, in your report and on the issue; a change it needs in Chord or Durable becomes an issue for Mario
    ("Base files and other packages' plugins").
 5. **Test and measure** as `testing.md` and `performance.md` say, before you report: where the package could regress
-   performance, its benches in the result format and `npm run bench:compare` against origin/main once per review round
-   (`performance.md`, "Comparing": prepared under `heavy.sh test`, timed under `heavy.sh bench`, never beside the
-   gates), its table in the report; a regressed or undecided row says why.
+   performance, it ships its benches in the result format. Bench code only has to type-check (`cd apps/p4 && npm run
+   check` covers `bench/**`); a change that breaks a bench fixes it to compile. No bench, bench test or
+   `bench:compare` runs while the package is built, reviewed or gated: every bench runs once a day on main
+   (`performance.md`, "The daily run"), and a regression is chased from there.
 6. **Review, always by two models:** Opus and Astra, each a fresh agent. Prime each one: it first reads
    `README.md` and the guides it lists, in full, then the plan on the item issue, then the code. Opus checks the fit with
    Chord, p4 and the kind pattern and whether the code is clean and simple (readable, no needless parts, the code
@@ -129,10 +131,10 @@ Label `Implementation`. The stage ends with the push to main; whoever pushed the
    your own protocol. Wait for both, combine their findings into one list (musts, shoulds and nits), fix all of it, and
    have the same two review again until both are clean. Every reproduction a reviewer writes becomes a test, named
    after the rule it pins.
-7. **Gates:** the repository root's `npm run check` and `cd apps/p4 && npm run check` clean; `npm test` in `apps/p4`
-   passes, serially and with four runs at once; for UI work the browser tests (`testing.md`, "UI tests"); the numbers
-   of `performance.md`, reported in the issue, the report of the pushed head carrying the compare's table (step 5). If
-   the rebase before the push moved your commits onto new ones of main, run the gates again on that HEAD.
+7. **Gates:** the repository root's `npm run check` and `cd apps/p4 && npm run check` clean (bench code included);
+   `npm test` in `apps/p4` passes, serially and with four runs at once; for UI work the browser tests (`testing.md`, "UI
+   tests"); no bench and no bench test (step 5). If the rebase before the push moved your commits onto new ones of main,
+   run the gates again on that HEAD.
 8. **Push to main** (git rules below).
 
 ### Review and Polish
@@ -202,9 +204,9 @@ commit, and the commit is the record of what was built for it.
 - [ ] Every decision asked one at a time and recorded in the issue.
 - [ ] Only your plugins changed, apart from the base-file changes listed for Mario; every other needed change written
       up and taken to its owner.
-- [ ] `cd apps/p4 && npm run check` clean; `npm test` passes, serially and with four runs at once.
-- [ ] The tests and numbers of `testing.md` and `performance.md`, reported in the issue; `bench:compare` against
-      origin/main where the package could regress performance, its table in the report.
+- [ ] `cd apps/p4 && npm run check` clean, bench code included; `npm test` passes, serially and with four runs at once.
+- [ ] The tests of `testing.md`; where the package could regress performance, its benches (`performance.md`),
+      type-checked, not run; their numbers from the daily run on main reported in the issue once it lands.
 - [ ] Review rounds by Opus and Astra until both are clean, each primed with the guides, their findings combined; reproductions
       are tests.
 - [ ] Stored data migrated, not dropped.

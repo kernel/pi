@@ -19,21 +19,17 @@ import {
 	type Context,
 	BACKGROUND_CONTEXT as context,
 	defineFacet,
-	obj,
 	type P4Principal,
 	type PluginFacet,
-	str,
 	until,
 	untilAborted,
 	withCancel,
 } from "@earendil-works/p4/v1";
 import { eventually } from "../../../test/until.ts";
-import { Gives, SignOuts, ThingHooks, ThingsStore } from "../contract.server.ts";
+import { Gives, KindHooks, SignOuts, ThingsStore } from "../contract.server.ts";
 import type { CleanupSource, Source } from "../contract.ts";
-import { FamilyMemberRegistries } from "../family.ts";
 import { defineThing } from "../kind.ts";
-import { thingFamilyMemberServer, thingServer } from "../thing-server.ts";
-import { Device } from "./devices.ts";
+import { thingServer } from "../thing-server.ts";
 import { BOARD_PLUGIN } from "./kinds.ts";
 import { type World, world } from "./world.ts";
 
@@ -325,8 +321,8 @@ describe("a refused make's undo (`things.retire`)", () => {
 describe("a workspace's removal (`things.remove`) and its telling (`things.gone`)", () => {
 	/** A plain workspace `name` under `parent` in `w`. */
 	const space = async (w: World, parent: string, name: string) =>
-		(await w.host.get(ThingsStore, {}, context)).make(
-			{ kind: "things.workspace", familyMember: "things.plain", workspace: parent, name, input: {}, by: BY },
+		(await w.host.get(ThingsStore, {}, context)).makeWorkspace(
+			{ kind: "things.plain", workspace: parent, name, input: {}, by: BY },
 			context,
 		);
 
@@ -399,28 +395,10 @@ describe("a workspace's removal (`things.remove`) and its telling (`things.gone`
 		return w;
 	}
 
-	it("a telling's wait for new code ignores a new table of a family member the registry refuses", async () => {
-		// Its config schema refuses `{}`: the server installs no such member, and composes the members anew without it.
-		const Strict = Device.familyMember("test.strict", {
-			version: 1,
-			makers: "people",
-			config: obj({ host: str() }),
-			input: obj({}),
-		});
-		const w = await noNewCode(
-			{ name: "extra", facet: defineFacet(() => {}) },
-			defineFacet((host) =>
-				thingFamilyMemberServer(host, Strict, { connect: async () => "", describe: async () => "" }),
-			),
-			(at) => at.host.registry(FamilyMemberRegistries.server, context),
-		);
-		assert.ok(JSON.stringify(w.errors).includes("test.strict is not installed"));
-	});
-
 	it("a telling's wait for new code ignores a new table of a plugin contributing the same hooks again", async () => {
 		const same = { kind: "test.same" };
-		const extra = { name: "extra", facet: defineFacet((_host, self) => self.contribute(ThingHooks, same)) };
-		await noNewCode(extra, { ...extra.facet }, (at) => at.host.registry(ThingHooks, context));
+		const extra = { name: "extra", facet: defineFacet((_host, self) => self.contribute(KindHooks, same)) };
+		await noNewCode(extra, { ...extra.facet }, (at) => at.host.registry(KindHooks, context));
 	});
 });
 
@@ -451,14 +429,14 @@ describe("the sign-outs of removed persons (`things.sign-out`)", () => {
 });
 
 describe("a reload of the things plugin while a store job runs", () => {
-	it("a question asked meanwhile loads one index, and a thing held across it stays live", async () => {
+	it("a question asked meanwhile is answered by the next World alone, and a thing held across it stays live", async () => {
 		const w = await open();
 		const store = await w.host.get(ThingsStore, {}, context);
 		const pi = (await store.workspaces.children.page({ parent: "" }, 1, context)).items[0]!.workspace;
 		let at = pi;
 		for (let i = 0; i < 4; i++) {
-			at = await store.make(
-				{ kind: "things.workspace", familyMember: "things.plain", workspace: at, name: `w${i}`, input: {}, by: BY },
+			at = await store.makeWorkspace(
+				{ kind: "things.plain", workspace: at, name: `w${i}`, input: {}, by: BY },
 				context,
 			);
 		}
@@ -472,15 +450,15 @@ describe("a reload of the things plugin while a store job runs", () => {
 		await removed(w);
 		await called(1);
 		await w.reload("@earendil-works/p4-things", context);
-		// The delete still runs: asked now, the question loads the next store's index alone (27 reads at depth 5).
-		const reads = w.count("things.access.reads");
+		// The delete still runs: asked now, the question is the next store's World's alone (5 computes at depth 5).
+		const computes = w.count("things.world.computes");
 		const asked = await w.host.get(Gives, { workspace: at, caller: `person:${ada}` }, context);
 		await eventually(
 			() => w.runs("things.retire"),
 			(count) => count === 0,
 		);
 		await until(held.state, (state) => state.kind === "live", context);
-		assert.equal(w.count("things.access.reads") - reads, 27);
+		assert.equal(w.count("things.world.computes") - computes, 5);
 		assert.ok(!states.includes("failed"), states.join(","));
 		asked.release();
 		held.release();
