@@ -98,7 +98,11 @@ export class ConversationTranscript {
 
 	/** Take one value of the view: its window's entries join the transcript. */
 	merge(view: ConversationView): TranscriptView {
+		const previous = this.#last;
 		this.#last = view;
+		if (previous !== undefined && previous.entries === view.entries && previous.before === view.before) {
+			return this.#result();
+		}
 		const { entries, before } = view;
 		const hi = entries.at(-1)?.id ?? before ?? Number.NEGATIVE_INFINITY;
 		this.#cover(before ?? Number.NEGATIVE_INFINITY, hi, entries);
@@ -174,6 +178,7 @@ export class ConversationTranscript {
 	 * ones, shrink the gaps they fill, extend the known range, and open a gap where the range does not continue it.
 	 */
 	#cover(lo: number, hi: number, added: readonly EntryRecord[]): void {
+		if (this.#started && this.#gaps.length === 0 && lo >= this.#low && hi <= this.#tail) return;
 		const fresh = added.filter((entry) => !this.#ids.has(entry.id));
 		for (const entry of fresh) this.#ids.add(entry.id);
 		const held = this.#entries;

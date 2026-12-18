@@ -266,6 +266,8 @@ export class Transaction implements Tx {
 	/** Atomic batch; conversation and entry writes stage eagerly, while task and document writes assemble later. */
 	readonly #writes: StorageWrite[] = [];
 	readonly #createdConversationIds = new Set<ConversationId>();
+	/** Non-fork conversations created in this transaction; they have no committed documents to load. */
+	readonly #emptyCreatedConversationIds = new Set<ConversationId>();
 	readonly #forkSourceConversationIds = new Set<ConversationId>();
 	readonly #forkSourceDocumentIds = new Set<DocumentId>();
 	/** One entry per task touched by a public read, candidate write, or document-owner lookup. */
@@ -419,6 +421,7 @@ export class Transaction implements Tx {
 			this.#latestDocumentByAddress.set(entry.addressId, entry);
 		}
 		if (parent !== undefined) this.#forkSourceConversationIds.add(parent.conversationId);
+		else this.#emptyCreatedConversationIds.add(id);
 		this.#createdConversationIds.add(id);
 		this.#writes.push({ type: "conversation", value: record });
 		await this.#host.conversationCreated(this, record);
@@ -723,9 +726,13 @@ export class Transaction implements Tx {
 
 	async #acquire(entry: DocumentEntry, seed: JsonValue | undefined, skipLoad: boolean): Promise<Draft<JsonObject>> {
 		const definition = entry.definition!;
-		const loaded = skipLoad
-			? undefined
-			: await this.#host.load(definition, entry.addressId, entry.address, this.#context);
+		const scope = entry.address.scope;
+		const emptyConversation =
+			scope.kind === "conversation" && this.#emptyCreatedConversationIds.has(scope.conversationId);
+		const loaded =
+			skipLoad || emptyConversation
+				? undefined
+				: await this.#host.load(definition, entry.addressId, entry.address, this.#context);
 		this.#assertOpen();
 		if (loaded !== undefined) {
 			checkRecordScope(definition, loaded.record);
@@ -734,7 +741,6 @@ export class Transaction implements Tx {
 			entry.change = loaded.tracker.beginChange();
 			return entry.change.state;
 		}
-		const scope = entry.address.scope;
 		if (scope.kind === "conversation") await this.#requireConversation(scope.conversationId);
 		if (scope.kind === "task") {
 			const task = await this.#currentTask(scope.taskId);
@@ -786,6 +792,8 @@ export class Transaction implements Tx {
 	}
 
 	async #findRetirement(entry: DocumentEntry): Promise<void> {
+		const scope = entry.address.scope;
+		if (scope.kind === "conversation" && this.#emptyCreatedConversationIds.has(scope.conversationId)) return;
 		const gate = this.#host.touch(documentKey(entry.addressId));
 		if (gate !== undefined) await gate;
 		const record =
@@ -809,9 +817,10 @@ export class Transaction implements Tx {
 
 	/**
 	 * Seal after callback success, prepare every open change, and assemble the atomic batch.
-	 * Any failure aborts every change before Storage admission.
+	 * Any failure aborts every change before Storage admission. When `skipValidation` is true and the commit is
+	 * holdable in memory, value admission is deferred until `storeHeld()` writes it to Storage.
 	 */
-	async settleSuccess(): Promise<readonly StorageWrite[]> {
+	async settleSuccess(skipValidation = false): Promise<readonly StorageWrite[]> {
 		this.#sealed = true;
 		if (this.#pendingOperations.size > 0) {
 			this.#abortChanges();
@@ -825,7 +834,7 @@ export class Transaction implements Tx {
 				if (document.change !== undefined) document.prepared = document.change.prepare();
 			}
 			const writes = await this.#assemble();
-			if (this.#host.validateValue !== undefined) {
+			if (this.#host.validateValue !== undefined && !(skipValidation && this.holdable() !== undefined)) {
 				for (const write of writes) {
 					if ("value" in write) this.#host.validateValue(write.value);
 					else if ("content" in write) {
@@ -1369,6 +1378,7 @@ export function storeHeld(
 	version: number,
 	validateValue?: (value: unknown) => void,
 ): { readonly content: DocumentContent; readonly ops: readonly Op[] } {
+	if (validateValue !== undefined) validateValue(value);
 	hold.pending.push(ops);
 	const taken = hold.pending.take();
 	if (taken.kind === "replace") return { content: { version, kind: "base", value }, ops: [["r", value]] };
@@ -1377,7 +1387,6 @@ export function storeHeld(
 		try {
 			validateValue(taken.ops);
 		} catch {
-			validateValue(value);
 			return { content: { version, kind: "base", value }, ops: [["r", value]] };
 		}
 	}

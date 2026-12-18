@@ -83,6 +83,7 @@ async function readHead(
 	const decoder = rangeDecoder();
 	let text = "";
 	let newlines = 0;
+	let bytesRead = 0;
 	for (let position = skipBom && start === 0 ? 3 : start; position < end; ) {
 		const bytes = getOrThrow(await reader.read(position, Math.min(READ_CHUNK, end - position), context));
 		if (bytes.length === 0) break;
@@ -90,7 +91,9 @@ async function readHead(
 		const decoded = decoder.decode(bytes, { stream: true });
 		text += decoded;
 		for (let index = decoded.indexOf("\n"); index !== -1; index = decoded.indexOf("\n", index + 1)) newlines++;
-		if (newlines >= DEFAULT_MAX_LINES || utf8ByteLength(text) > DEFAULT_MAX_BYTES + 1) return text;
+		if (newlines >= DEFAULT_MAX_LINES || bytesRead + decoded.length > DEFAULT_MAX_BYTES + 1) return text;
+		bytesRead += utf8ByteLength(decoded);
+		if (bytesRead > DEFAULT_MAX_BYTES + 1) return text;
 	}
 	return text + decoder.decode();
 }
@@ -287,7 +290,9 @@ async function readText(
 		// Show the start of the line, cut at the byte limit on a character boundary. Like `allLines[startLine]`, a
 		// fractional start line names no line.
 		const integral = Number.isInteger(startLine);
-		const lineBytes = new TextEncoder().encode(integral ? (head.split("\n")[0] ?? "") : "");
+		const newline = integral ? head.indexOf("\n") : -1;
+		const firstLine = integral ? (newline === -1 ? head : head.slice(0, newline)) : "";
+		const lineBytes = new TextEncoder().encode(firstLine);
 		const lineSize = integral ? scan.firstLineBytes : 0;
 		const end = characterEnd(lineBytes, DEFAULT_MAX_BYTES);
 		outputText = new TextDecoder().decode(lineBytes.subarray(0, end));

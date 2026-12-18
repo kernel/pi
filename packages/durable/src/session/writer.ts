@@ -42,6 +42,7 @@ type Admitted = Part & {
 type FailedOutcome = { readonly kind: "own"; readonly error: unknown } | { readonly kind: "failed" };
 
 const SESSION_FAILED: FailedOutcome = { kind: "failed" };
+const SETTLED: Promise<void> = Promise.resolve();
 
 /** What the writer needs of its Session. */
 export type WriterHost = {
@@ -84,6 +85,7 @@ export class Writer {
 	/** Admitted parts not yet sent, in line order. */
 	#queue: Admitted[] = [];
 	#flight = false;
+	#scheduled = false;
 	/** Per key, the newest unpublished part that writes it. */
 	readonly #unpublished = new Map<string, Admitted>();
 	/** The newest admitted part that is not yet published, whose gate opens after every earlier one's. */
@@ -116,7 +118,7 @@ export class Writer {
 		for (const key of spec.keys) this.#unpublished.set(key, part);
 		this.#newest = part;
 		this.#queue.push(part);
-		this.#pump();
+		this.#schedulePump();
 		return part;
 	}
 
@@ -133,6 +135,16 @@ export class Writer {
 	/** Keys with an unpublished writer, for tests that bound memory. */
 	get unpublished(): number {
 		return this.#unpublished.size;
+	}
+
+	/** Coalesce commits admitted in the same tick into the first batch. */
+	#schedulePump(): void {
+		if (this.#flight || this.#scheduled || this.#queue.length === 0) return;
+		this.#scheduled = true;
+		void SETTLED.then(() => {
+			this.#scheduled = false;
+			this.#pump();
+		});
 	}
 
 	#pump(): void {
