@@ -29,6 +29,7 @@ import type {
 	CodemodeDeclaredTool,
 	CodemodeDuring,
 	CodemodeError,
+	CodemodeErrorKind,
 	CodemodeExecuteOptions,
 	CodemodeOutcome,
 	CodemodeOutputItem,
@@ -71,8 +72,12 @@ export interface VmEvents {
 /** The host's handle on a running VM. */
 export interface VmChannel {
 	post(message: HostToWorkerMessage): void;
-	/** Requests VM shutdown. Called once; may resolve before a worker or remote VM actually exits. */
-	stop(): Promise<void>;
+	/**
+	 * Requests VM shutdown. Called once; may resolve before a worker or remote VM actually exits.
+	 * `outcome` is `"ok"` for a successful completion or the error kind that ended the execution;
+	 * omitted when cancelling a launcher channel that resolved after the execution already finished.
+	 */
+	stop(outcome?: "ok" | CodemodeErrorKind): Promise<void>;
 }
 
 /**
@@ -442,7 +447,7 @@ class Execution {
 			return;
 		}
 		this.channel
-			.stop()
+			.stop(error ? error.kind : "ok")
 			.catch(() => undefined)
 			.then(() => this.resolveResult(result));
 	}

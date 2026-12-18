@@ -160,6 +160,17 @@ export interface CodemodeSandboxOptions extends CodemodeSandboxBaseOptions {
 	 * limits until it exits. A thrown callback error fails the execution and requests worker termination.
 	 */
 	onWorkerStarted?(exited: Promise<void>): void;
+	/**
+	 * Maximum number of idle worker threads kept in the pool for reuse across executions. Defaults to
+	 * `Math.min(os.availableParallelism(), 4)`. Set to `0` to spawn a fresh worker per execution.
+	 * Pooling is bypassed when `workerUrl`, `acquireWorker`, or `onWorkerStarted` is set.
+	 */
+	maxIdleWorkers?: number;
+	/**
+	 * How long an idle pooled worker waits before being terminated, in milliseconds. Default: 60000.
+	 * The timer is unref'd so idle workers do not keep Node or Bun alive.
+	 */
+	idleWorkerTimeoutMs?: number;
 }
 
 /** A call the script made in a {@link CodemodeSandboxBase.start} run, answered with `CodemodeRun.deliver()`. */

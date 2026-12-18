@@ -45,17 +45,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
 const IMAGE_HELPER_EXPECTS =
 	'image expects a non-empty image URL string, an object with image_url, or an image block { type: "image", data, mimeType }';
 
-export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson) {
-	"use strict";
-
-	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
-	// reachable from instances (iterator and generator prototypes, %TypedArray%).
-	//
-	// Freezing alone breaks ordinary code through the "override mistake": a data property that is
-	// read-only on a prototype cannot be assigned on an instance either, so
-	// this.name = "MyError" in an Error subclass would throw. Commonly overridden properties
-	// become accessors whose setter defines an own property on the instance instead.
-	(function lockdown() {
+const LOCKDOWN_BODY = `(function lockdown() {
 		const OVERRIDABLE = new Set(["constructor", "name", "message", "toString", "toLocaleString", "valueOf", "toJSON"]);
 		const seen = new Set([globalThis]);
 		const queue = [];
@@ -136,14 +126,16 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 			}
 			Object.freeze(object);
 		}
-	})();
-	const stringify = JSON.stringify;
+	})();`;
+
+const INTRINSICS_CAPTURE = `const stringify = JSON.stringify;
 	const parse = JSON.parse;
 	const promiseThen = Promise.prototype.then;
 	const ErrorCtor = Error;
 	const TypeErrorCtor = TypeError;
-	const RangeErrorCtor = RangeError;
-	const pending = new Map();
+	const RangeErrorCtor = RangeError;`;
+
+const FACTORY_BODY = `const pending = new Map();
 	let nextId = 1;
 	let finished = false;
 	// Thrown by exit() to unwind the script after it already reported success.
@@ -520,5 +512,79 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 			);
 			return true;
 		},
+	};`;
+
+export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson, storeJson) {
+	"use strict";
+
+	// Freeze every object reachable from the built-in globals, plus the intrinsics that are only
+	// reachable from instances (iterator and generator prototypes, %TypedArray%).
+	//
+	// Freezing alone breaks ordinary code through the "override mistake": a data property that is
+	// read-only on a prototype cannot be assigned on an instance either, so
+	// this.name = "MyError" in an Error subclass would throw. Commonly overridden properties
+	// become accessors whose setter defines an own property on the instance instead.
+	${LOCKDOWN_BODY}
+	${INTRINSICS_CAPTURE}
+	${FACTORY_BODY}
+})`;
+
+/**
+ * Snapshot-friendly prelude variant for non-deterministic pooled runs. Runs `lockdown()` and
+ * captures pristine intrinsics once before `vm.snapshot()`. Restored VMs share the same frozen
+ * QuickJS image, so `Math.random` is replaced before `lockdown()` with a closure-backed
+ * xoshiro128** generator seeded once per restored run by the host via the returned factory.
+ * Neither the seed slot nor the factory is exposed on `globalThis`.
+ */
+export const PRELUDE_SNAPSHOT_SOURCE: string = `(function (bridge) {
+	"use strict";
+
+	const imul = Math.imul;
+	let s0 = 0x9e3779b9;
+	let s1 = 0x243f6a88;
+	let s2 = 0xb7e15162;
+	let s3 = 0x6a09e667;
+	let seeded = false;
+
+	function nextU32() {
+		const x = imul(s1, 5);
+		const result = imul((x << 7) | (x >>> 25), 9) >>> 0;
+		const t = s1 << 9;
+		s2 ^= s0;
+		s3 ^= s1;
+		s1 ^= s2;
+		s0 ^= s3;
+		s2 ^= t;
+		s3 = (s3 << 11) | (s3 >>> 21);
+		return result;
+	}
+
+	const randomHolder = {
+		random() {
+			return ((nextU32() >>> 5) * 67108864 + (nextU32() >>> 6)) / 9007199254740992;
+		},
+	};
+	Object.defineProperty(Math, "random", {
+		value: randomHolder.random,
+		writable: true,
+		enumerable: false,
+		configurable: true,
+	});
+
+	${LOCKDOWN_BODY}
+	${INTRINSICS_CAPTURE}
+
+	return function (toolsJson, globalsJson, storeJson, seed0, seed1, seed2, seed3) {
+		if (!seeded) {
+			seeded = true;
+			s0 = seed0 >>> 0;
+			s1 = seed1 >>> 0;
+			s2 = seed2 >>> 0;
+			s3 = seed3 >>> 0;
+			if ((s0 | s1 | s2 | s3) === 0) s0 = 1;
+			nextU32();
+			nextU32();
+		}
+		${FACTORY_BODY}
 	};
 })`;

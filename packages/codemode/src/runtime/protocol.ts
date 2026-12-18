@@ -37,6 +37,15 @@ export interface WorkerData extends VmStartData {
 	interrupt: SharedArrayBuffer;
 }
 
+/** `workerData` for a pooled worker that runs multiple sequential scripts, each in a fresh VM. */
+export interface PooledWorkerData {
+	pooled: true;
+	/** Compiled `quickjs-wasi` module. Structured clone shares the compiled code once per worker. */
+	wasm: CodemodeWasmModule;
+	/** One Int32 the host sets to non-zero before terminating the worker. */
+	interrupt: SharedArrayBuffer;
+}
+
 /** JSON-encoded `{ name?, message, stack? }` of an error thrown by the script. */
 export type ScriptErrorJson = string;
 
@@ -75,6 +84,14 @@ export type HostToWorkerMessage =
 		properties?: string;
 	};
 
+export type PooledHostToWorkerMessage =
+	| { type: "run"; runId: number; data: VmStartData }
+	| { type: "result"; runId: number; message: HostToWorkerMessage };
+
+export type PooledWorkerToHostMessage =
+	| { type: "vm"; runId: number; message: WorkerToHostMessage }
+	| { type: "idle"; runId: number };
+
 export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMessage {
 	if (typeof value !== "object" || value === null) return false;
 	const type = (value as { type?: unknown }).type;
@@ -90,4 +107,34 @@ export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMess
 
 export function isHostToWorkerMessage(value: unknown): value is HostToWorkerMessage {
 	return typeof value === "object" && value !== null && (value as { type?: unknown }).type === "result";
+}
+
+export function isPooledWorkerData(value: unknown): value is PooledWorkerData {
+	return typeof value === "object" && value !== null && "pooled" in value && value.pooled === true;
+}
+
+export function isPooledHostToWorkerMessage(value: unknown): value is PooledHostToWorkerMessage {
+	if (typeof value !== "object" || value === null) return false;
+	const type = (value as { type?: unknown }).type;
+	return type === "run" || type === "result";
+}
+
+export function isPooledWorkerToHostMessage(value: unknown): value is PooledWorkerToHostMessage {
+	if (typeof value !== "object" || value === null) return false;
+	const type = (value as { type?: unknown }).type;
+	return type === "vm" || type === "idle";
+}
+
+/** Returns true when a serialized script error is a QuickJS out-of-memory error. */
+export function isOutOfMemoryError(errorJson: ScriptErrorJson): boolean {
+	try {
+		const parsed = JSON.parse(errorJson) as { name?: unknown; message?: unknown };
+		return (
+			parsed.name === "InternalError" &&
+			typeof parsed.message === "string" &&
+			parsed.message.includes("out of memory")
+		);
+	} catch {
+		return false;
+	}
 }

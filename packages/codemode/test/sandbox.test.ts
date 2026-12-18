@@ -13,7 +13,7 @@ import {
 	RemoteCodemodeSandbox,
 	serveCodemodeRemote,
 } from "../src/index.ts";
-import { PRELUDE_SOURCE } from "../src/runtime/prelude-source.ts";
+import { PRELUDE_SNAPSHOT_SOURCE, PRELUDE_SOURCE } from "../src/runtime/prelude-source.ts";
 
 /**
  * Every behavior test runs against each place a VM can run. The remote backend serves executions in
@@ -67,6 +67,7 @@ const WEBP = "UklGRgAAAABXRUJQ";
 describe("embedded sources", () => {
 	it("parse as JavaScript", () => {
 		expect(() => new vm.Script(PRELUDE_SOURCE, { filename: "prelude.js" })).not.toThrow();
+		expect(() => new vm.Script(PRELUDE_SNAPSHOT_SOURCE, { filename: "prelude-snapshot.js" })).not.toThrow();
 	});
 });
 
