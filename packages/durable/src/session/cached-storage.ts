@@ -61,10 +61,14 @@ export class CachedStorage implements Storage {
 	/** Per task that waits, or left its wait and has not changed since: what it waited on, and whether it left. */
 	readonly #waits = new Map<TaskId, { readonly on: readonly TaskId[]; left: boolean }>();
 	// Ended task records carry inputs and outcomes, such as a tool call's arguments, so fewer are kept.
-	readonly #tasks = new Lru<TaskId, AnyTaskRecord>(256);
-	readonly #submissions = new Lru<SubmissionId, SubmissionRecord>(256);
+	readonly #tasks = new Lru<TaskId, AnyTaskRecord>(2048);
+	readonly #submissions = new Lru<SubmissionId, SubmissionRecord>(2048);
 	/** Per record with a read in flight: the reads, and how many published commits wrote it since the first began. */
 	readonly #reads = new Map<Id<string>, { count: number; version: number }>();
+	/** Per-table write counters so overlapping scans never overwrite fresher published records. */
+	#conversationVersion = 0;
+	#taskVersion = 0;
+	#submissionVersion = 0;
 
 	constructor(storage: Storage) {
 		this.#storage = storage;
@@ -93,15 +97,18 @@ export class CachedStorage implements Storage {
 		for (const write of writes) {
 			switch (write.type) {
 				case "conversation":
+					this.#conversationVersion++;
 					this.#wrote(write.value.id);
 					this.#conversations.set(write.value.id, freeze(write.value));
 					break;
 				case "task":
+					this.#taskVersion++;
 					this.#wrote(write.value.id);
 					this.#followWait(write.value);
 					this.#keepTask(freeze(write.value));
 					break;
 				case "submission":
+					this.#submissionVersion++;
 					this.#wrote(write.value.id);
 					this.#submissions.set(write.value.id, freeze(write.value));
 					break;
@@ -123,13 +130,20 @@ export class CachedStorage implements Storage {
 		);
 	}
 
-	scanConversations(
+	async scanConversations(
 		query: ConversationQuery,
 		limit: number,
 		cursor: Cursor | undefined,
 		context: Context,
 	): Promise<Page<ConversationRecord, Cursor>> {
-		return this.#storage.scanConversations(query, limit, cursor, context);
+		const version = this.#conversationVersion;
+		const page = await this.#storage.scanConversations(query, limit, cursor, context);
+		if (this.#conversationVersion === version) {
+			for (const record of page.items) {
+				if (!this.#conversations.has(record.id)) this.#conversations.set(record.id, freeze(record));
+			}
+		}
+		return page;
 	}
 
 	entry(id: EntryId, context: Context): Promise<StoredEntry | undefined>;
@@ -170,28 +184,49 @@ export class CachedStorage implements Storage {
 		);
 	}
 
-	scanTasks(
+	async scanTasks(
 		query: TaskQuery,
 		limit: number,
 		cursor: Cursor | undefined,
 		context: Context,
 	): Promise<Page<AnyTaskRecord, Cursor>> {
-		return this.#storage.scanTasks(query, limit, cursor, context);
+		const version = this.#taskVersion;
+		const page = await this.#storage.scanTasks(query, limit, cursor, context);
+		if (this.#taskVersion === version) {
+			for (const record of page.items) {
+				if (
+					this.#liveTasks.has(record.id) ||
+					this.#awaited.get(record.id)?.record !== undefined ||
+					this.#tasks.has(record.id)
+				) {
+					continue;
+				}
+				this.#keepTask(freeze(record));
+			}
+		}
+		return page;
 	}
 
-	/** Cached as written only: this process writes every submission it settles, and a read one is usually settled. */
+	/** Cached as written or scanned only: a reopened Session reads a submission from Storage until it writes or scans it. */
 	submission(id: SubmissionId, context: Context): Promise<SubmissionRecord | undefined> {
 		const cached = this.#submissions.get(id);
 		return cached === undefined ? this.#storage.submission(id, context) : Promise.resolve(cached);
 	}
 
-	scanSubmissions(
+	async scanSubmissions(
 		query: SubmissionQuery,
 		limit: number,
 		cursor: Cursor | undefined,
 		context: Context,
 	): Promise<Page<SubmissionRecord, Cursor>> {
-		return this.#storage.scanSubmissions(query, limit, cursor, context);
+		const version = this.#submissionVersion;
+		const page = await this.#storage.scanSubmissions(query, limit, cursor, context);
+		if (this.#submissionVersion === version) {
+			for (const record of page.items) {
+				if (!this.#submissions.has(record.id)) this.#submissions.set(record.id, freeze(record));
+			}
+		}
+		return page;
 	}
 
 	submissionByRequest(
@@ -347,6 +382,10 @@ class Lru<K, V> {
 
 	constructor(capacity: number) {
 		this.#capacity = capacity;
+	}
+
+	has(key: K): boolean {
+		return this.#map.has(key);
 	}
 
 	get(key: K): V | undefined {

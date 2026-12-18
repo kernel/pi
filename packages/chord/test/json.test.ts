@@ -44,6 +44,17 @@ describe("copyJson", () => {
 		expect(Object.getPrototypeOf(copied)).toBeNull();
 		expect(Object.hasOwn(copied, "__proto__")).toBe(true);
 		expect(copied.__proto__).toEqual({ safe: true });
+
+		const plain = Object.defineProperty({}, "__proto__", {
+			value: { polluted: false },
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+		const copiedPlain = copyJson(plain) as Record<string, unknown>;
+		expect(Object.getPrototypeOf(copiedPlain)).toBe(Object.prototype);
+		expect(Object.hasOwn(copiedPlain, "__proto__")).toBe(true);
+		expect(copiedPlain.__proto__).toEqual({ polluted: false });
 	});
 
 	test("rejects cycles and non-strict container properties", () => {
@@ -52,12 +63,26 @@ describe("copyJson", () => {
 		const sparse: unknown[] = [];
 		sparse[1] = 1;
 		const extra = Object.assign([1], { extra: 2 });
+		const arraySymbol = Object.assign([1], { [Symbol("extra")]: 2 });
+		const arrayHidden = Object.defineProperty([1], 0, { enumerable: false, value: 1 });
+		const arrayAccessor = Object.defineProperty([1], 0, { enumerable: true, get: () => 1 });
 		class ArraySubclass extends Array<unknown> {}
 		const subclass = new ArraySubclass(1);
 		const accessor = Object.defineProperty({}, "value", { enumerable: true, get: () => 1 });
 		const hidden = Object.defineProperty({}, "value", { enumerable: false, value: 1 });
 		const symbol = { [Symbol("value")]: 1 };
-		for (const invalid of [cyclic, sparse, extra, subclass, accessor, hidden, symbol]) {
+		for (const invalid of [
+			cyclic,
+			sparse,
+			extra,
+			arraySymbol,
+			arrayHidden,
+			arrayAccessor,
+			subclass,
+			accessor,
+			hidden,
+			symbol,
+		]) {
 			expect(isJsonValue(invalid)).toBe(false);
 			expect(() => copyJson(invalid)).toThrow(/strict JSON/);
 		}

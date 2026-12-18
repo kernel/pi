@@ -98,7 +98,16 @@ type Hold = HeldDocument & {
 /** The armed store of held documents: a foreground timer for the earliest deadline, `fired` once its job is queued. */
 type HoldTimer = { readonly at: number; disarm: () => void; fired: boolean };
 
+type CommitListener = (publication: ObservedCommit, context: Context) => void;
+type TaskDocumentIndex = {
+	readonly byId: Map<DocumentId, DocumentRecord>;
+	readonly byAddress: Map<string, DocumentId>;
+};
+
 const NO_HOLDS: readonly Hold[] = [];
+const EMPTY_DOCUMENTS: readonly DocumentRecord[] = [];
+/** Maximum cached documents kept before `#sweepDocuments()` evicts oldest idle, unpinned, non-writer-gated entries. */
+const MAX_CACHED_DOCUMENTS = 2000;
 
 const NO_OPERATIONS: readonly Op[] = [];
 
@@ -225,9 +234,9 @@ export class SessionImpl implements Session {
 	readonly #tails: ConversationTails | undefined;
 	/**
 	 * The current documents of each live task this Session created, so the commit that ends a task retires them without
-	 * a scan. An entry starts with its task's creation and goes when the task is terminal: bounded by live tasks.
+	 * a scan and missing lookups skip Storage. `null` until the task actually creates a document, avoiding empty Maps.
 	 */
-	readonly #taskDocuments = new Map<TaskId, Map<DocumentId, DocumentRecord>>();
+	readonly #taskDocuments = new Map<TaskId, TaskDocumentIndex | null>();
 	readonly #documents = new Map<string, LoadedDocument>();
 	/** Cached documents with no observer attached, by address, oldest use first, with the time of that use. */
 	readonly #idleDocuments = new Map<string, number>();
@@ -250,8 +259,12 @@ export class SessionImpl implements Session {
 	#documentTimersUnavailable = false;
 	/** Host commit observers (`observeCommits()`), each behind `guardObserver()`. */
 	readonly #commitListeners = new Set<GuardedObserver<CommitPublication>>();
-	/** The Session's own listeners, such as its scheduler's: they keep memory in step with storage, so a throw fails it. */
-	readonly #internalListeners = new Set<(publication: ObservedCommit, context: Context) => void>();
+	/** Whole-commit internal listeners (scheduler, submissions, views, task graph). */
+	readonly #internalListeners = new Set<CommitListener>();
+	/** Document observers indexed by logical address ID so commits only notify observers of touched addresses. */
+	readonly #docListeners = new Map<string, Set<CommitListener>>();
+	/** Task-document observers indexed by owner task ID so only terminal writes to that task wake them. */
+	readonly #taskEndListeners = new Map<TaskId, Set<CommitListener>>();
 	readonly #closeListeners = new Set<() => void>();
 	readonly #host: TransactionHost;
 	/** The record cache under the guard, which the writer applies each batch to at its publication. */
@@ -367,7 +380,11 @@ export class SessionImpl implements Session {
 				if (this.#documents.get(id)?.record.id === recordId) this.#dropDocument(id);
 			},
 			conversationCreated: (tx, record) => this.conversationCreated(tx, record),
-			taskDocuments: (taskId) => this.#taskDocuments.get(taskId)?.values(),
+			taskDocuments: (taskId) => {
+				const known = this.#taskDocuments.get(taskId);
+				if (known === undefined) return undefined;
+				return known === null ? EMPTY_DOCUMENTS : known.byId.values();
+			},
 			latestEntryId: (conversationId, context) => this.latestEntryId(conversationId, context),
 			latestHeadMarker: (conversationId, context) => this.latestHeadMarker(conversationId, undefined, context),
 		};
@@ -808,6 +825,8 @@ export class SessionImpl implements Session {
 						const end = closeEnds(this.#failure).observer;
 						for (const observer of observers) observer.end(end);
 						this.#internalListeners.clear();
+						this.#docListeners.clear();
+						this.#taskEndListeners.clear();
 						this.#documents.clear();
 						this.#idleDocuments.clear();
 						this.#attachedDocuments.clear();
@@ -995,8 +1014,12 @@ export class SessionImpl implements Session {
 		if (since !== undefined && now - since < Math.min(1_000, this.#documentRetentionMs() / 10)) return;
 		this.#idleDocuments.delete(addressId);
 		this.#idleDocuments.set(addressId, now);
-		// A pending sweep for the oldest document comes first unless the retention was shortened since; then it moves up.
-		if (this.#documentSweep === undefined || this.#documentSweep.at > now + this.#documentRetentionMs()) {
+		// A pending sweep for the oldest document comes first unless retention shortened or the cache exceeded its cap.
+		if (
+			this.#documentSweep === undefined ||
+			this.#documentSweep.at > now + this.#documentRetentionMs() ||
+			this.#documents.size > MAX_CACHED_DOCUMENTS
+		) {
 			this.#scheduleDocumentSweep();
 		}
 	}
@@ -1021,7 +1044,7 @@ export class SessionImpl implements Session {
 			break;
 		}
 		if (oldest === undefined) return;
-		const at = oldest + this.#documentRetentionMs();
+		const at = this.#documents.size > MAX_CACHED_DOCUMENTS ? this.#clock() : oldest + this.#documentRetentionMs();
 		if (this.#documentSweep !== undefined && this.#documentSweep.at <= at) return;
 		this.#documentSweep?.disarm?.();
 		// The pending sweep stays set until its job runs, so touches while the line is busy queue no more.
@@ -1053,11 +1076,11 @@ export class SessionImpl implements Session {
 		sweep.disarm = disarm;
 	}
 
-	/** On the line: evict the idle documents whose retention passed, oldest first, then schedule the next eviction. */
+	/** On the line: evict idle documents whose retention passed or beyond `MAX_CACHED_DOCUMENTS`, oldest first. */
 	#sweepDocuments(): void {
 		const expired = this.#clock() - this.#documentRetentionMs();
 		for (const [addressId, since] of this.#idleDocuments) {
-			if (since > expired) break;
+			if (since > expired && this.#documents.size <= MAX_CACHED_DOCUMENTS) break;
 			// A document with an unpublished change stays until its publication touches it.
 			if (this.#writer.gate(documentKey(addressId)) !== undefined) continue;
 			this.#dropDocument(addressId);
@@ -1105,7 +1128,7 @@ export class SessionImpl implements Session {
 		}
 		let writes: readonly StorageWrite[];
 		try {
-			writes = await tx.settleSuccess();
+			writes = await tx.settleSuccess(withinMs !== undefined);
 		} catch (error) {
 			// Settlement aborted every change already.
 			this.#sweepDocuments();
@@ -1188,22 +1211,36 @@ export class SessionImpl implements Session {
 		const failure = this.#publish(seq, writes, documents, context);
 		if (taken.length > 0) this.#release(taken);
 		for (const document of documents.stored) this.#touchDocument(addressId(document.record));
-		return failure === undefined ? undefined : { kind: "listener", error: failure.error };
+		return failure;
 	}
 
 	/**
-	 * At publication: keep `#taskDocuments` in step with a stored commit: the tasks it creates start with no documents,
-	 * task documents it creates join their task, ones it retires leave, and tasks it ends leave the index.
+	 * At publication: keep `#taskDocuments` in step with a stored commit: the tasks it creates start with `null` (no
+	 * Maps allocated until a document is created), task documents join their task, retired ones leave, and terminal
+	 * tasks leave the index.
 	 */
 	#indexTaskDocuments(tx: Transaction, writes: readonly StorageWrite[], documents: AdoptedDocuments, seq: Seq): void {
-		for (const id of tx.createdTaskIds()) this.#taskDocuments.set(id, new Map());
+		for (const id of tx.createdTaskIds()) this.#taskDocuments.set(id, null);
 		if (this.#taskDocuments.size === 0) return;
 		for (const change of documents.stored) {
 			if (change.type !== "document" || change.record.scope.kind !== "task") continue;
-			const known = this.#taskDocuments.get(change.record.scope.taskId);
+			const taskId = change.record.scope.taskId;
+			let known = this.#taskDocuments.get(taskId);
 			if (known === undefined) continue;
-			if (change.kind === "retire") known.delete(change.record.id);
-			else if (change.record.createdAt === seq) known.set(change.record.id, change.record);
+			if (change.kind === "retire") {
+				if (known === null) continue;
+				const addr = addressId(change.record);
+				if (known.byAddress.get(addr) === change.record.id) known.byAddress.delete(addr);
+				known.byId.delete(change.record.id);
+				if (known.byId.size === 0) this.#taskDocuments.set(taskId, null);
+			} else if (change.record.createdAt === seq) {
+				if (known === null) {
+					known = { byId: new Map(), byAddress: new Map() };
+					this.#taskDocuments.set(taskId, known);
+				}
+				known.byId.set(change.record.id, change.record);
+				known.byAddress.set(addressId(change.record), change.record.id);
+			}
 		}
 		for (const write of writes) {
 			if (write.type === "task" && write.value.state.status === "terminal")
@@ -1243,16 +1280,7 @@ export class SessionImpl implements Session {
 		}
 		this.#armHoldTimer();
 		const publication: ObservedCommit = { kind: "memory", changes: documents };
-		let failure: PublishFailure | undefined;
-		for (const listener of [...this.#internalListeners]) {
-			// Our own observers are synchronous.
-			try {
-				listener(publication, context);
-			} catch (error) {
-				failure ??= { kind: "listener", error };
-			}
-		}
-		return failure;
+		return this.#notifyInternal(publication, context);
 	}
 
 	/**
@@ -1339,9 +1367,10 @@ export class SessionImpl implements Session {
 		writes: readonly StorageWrite[],
 		documents: AdoptedDocuments,
 		context: Context,
-	): { readonly error: unknown } | undefined {
-		const changes: CommitChange[] | undefined =
-			this.#commitListeners.size > 0 || this.#internalListeners.size > 0 ? [] : undefined;
+	): PublishFailure | undefined {
+		const hasInternal =
+			this.#internalListeners.size > 0 || this.#docListeners.size > 0 || this.#taskEndListeners.size > 0;
+		const changes: CommitChange[] | undefined = this.#commitListeners.size > 0 || hasInternal ? [] : undefined;
 		for (const write of writes) {
 			switch (write.type) {
 				case "entry":
@@ -1379,15 +1408,80 @@ export class SessionImpl implements Session {
 					: { seq, changes: [...changes.slice(0, tables), ...documents.stored] };
 			this.#notifyHosts(stored, context);
 		}
-		// The commit is durable: a failing observer neither fails the commit nor skips the others.
-		let failure: { readonly error: unknown } | undefined;
-		for (const listener of [...this.#internalListeners]) {
-			// Our own observers are synchronous.
-			try {
-				listener(observed, context);
-			} catch (error) {
-				failure ??= { error };
+		return hasInternal ? this.#notifyInternal(observed, context) : undefined;
+	}
+
+	/** Subscribe a document observer to changes at `addressId` and (for task docs) terminal writes to `taskId`. */
+	#followDocument(addressId: string, taskId: TaskId | undefined, listener: CommitListener): () => void {
+		let docSet = this.#docListeners.get(addressId);
+		if (docSet === undefined) {
+			docSet = new Set();
+			this.#docListeners.set(addressId, docSet);
+		}
+		docSet.add(listener);
+		let taskSet: Set<CommitListener> | undefined;
+		if (taskId !== undefined) {
+			taskSet = this.#taskEndListeners.get(taskId);
+			if (taskSet === undefined) {
+				taskSet = new Set();
+				this.#taskEndListeners.set(taskId, taskSet);
 			}
+			taskSet.add(listener);
+		}
+		let active = true;
+		return () => {
+			if (!active) return;
+			active = false;
+			docSet.delete(listener);
+			if (docSet.size === 0 && this.#docListeners.get(addressId) === docSet) this.#docListeners.delete(addressId);
+			if (taskId !== undefined && taskSet !== undefined) {
+				taskSet.delete(listener);
+				if (taskSet.size === 0 && this.#taskEndListeners.get(taskId) === taskSet) {
+					this.#taskEndListeners.delete(taskId);
+				}
+			}
+		};
+	}
+
+	/** Notify whole-commit internal listeners plus document observers indexed by touched addresses and ended tasks. */
+	#notifyInternal(publication: ObservedCommit, context: Context): PublishFailure | undefined {
+		// The commit is durable: a failing observer neither fails the commit nor skips the others.
+		let failure: PublishFailure | undefined;
+		const invoke = (listener: CommitListener): void => {
+			try {
+				listener(publication, context);
+			} catch (error) {
+				failure ??= { kind: "listener", error };
+			}
+		};
+		if (this.#internalListeners.size > 0) {
+			for (const listener of [...this.#internalListeners]) invoke(listener);
+		}
+		if (this.#docListeners.size === 0 && this.#taskEndListeners.size === 0) return failure;
+		let firstSet: Set<CommitListener> | undefined;
+		let matched: Set<CommitListener> | undefined;
+		const collect = (listeners: Set<CommitListener> | undefined): void => {
+			if (listeners === undefined) return;
+			if (firstSet === undefined) {
+				firstSet = listeners;
+				return;
+			}
+			if (listeners === firstSet) return;
+			matched ??= new Set(firstSet);
+			for (const listener of listeners) matched.add(listener);
+		};
+		for (const change of publication.changes) {
+			if (change.type === "document") {
+				if (this.#docListeners.size > 0) collect(this.#docListeners.get(addressId(change.record)));
+			} else if (change.type === "task" && change.value.state.status === "terminal") {
+				if (this.#taskEndListeners.size > 0) collect(this.#taskEndListeners.get(change.value.id));
+			}
+		}
+		if (matched !== undefined) {
+			for (const listener of matched) invoke(listener);
+		} else if (firstSet !== undefined) {
+			if (firstSet.size === 1) invoke(firstSet.values().next().value!);
+			else for (const listener of [...firstSet]) invoke(listener);
 		}
 		return failure;
 	}
@@ -1491,7 +1585,8 @@ export class SessionImpl implements Session {
 			unpin();
 		};
 		const observer = create(loaded.tracker.value, detach, (error) => this.report(error));
-		unsubscribeCommit = this.followCommits((publication, context) => {
+		const taskId = address.scope.kind === "task" ? address.scope.taskId : undefined;
+		unsubscribeCommit = this.#followDocument(addressId, taskId, (publication, context) => {
 			// Listeners run from a copy of the set: another observer's call may have detached this one.
 			if (!attached) return;
 			let ownerEnds = false;
@@ -1573,6 +1668,10 @@ export class SessionImpl implements Session {
 				return hold === undefined ? NO_HOLDS : [hold];
 			}, context);
 			this.#dropDocument(addressId);
+		}
+		if (address.scope.kind === "task") {
+			const known = this.#taskDocuments.get(address.scope.taskId);
+			if (known !== undefined && (known === null || !known.byAddress.has(addressId))) return undefined;
 		}
 		const record = await this.#storage.findDocument(address, "current", context);
 		if (record === undefined) return undefined;

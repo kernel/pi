@@ -69,16 +69,16 @@ describe("cached storage", () => {
 		const backend = new CountingStorage();
 		const storage = new CachedStorage(backend);
 		await commit(storage, [{ type: "conversation", value: { id: idFromNumber<ConversationId>(1) } }]);
-		for (let id = 2; id < 600; id++) await commit(storage, [{ type: "task", value: task(id) }]);
+		for (let id = 2; id < 2200; id++) await commit(storage, [{ type: "task", value: task(id) }]);
 		// More live tasks than the ended table holds: each one's next change finds it without a read.
-		expect(storage.sizes).toMatchObject({ tasks: 0, liveTasks: 598 });
-		for (let id = 2; id < 600; id++) await storage.task(idFromNumber<TaskId>(id), context);
+		expect(storage.sizes).toMatchObject({ tasks: 0, liveTasks: 2198 });
+		for (let id = 2; id < 2200; id++) await storage.task(idFromNumber<TaskId>(id), context);
 		expect(backend.taskReads).toBe(0);
-		for (let id = 2; id < 600; id++) {
+		for (let id = 2; id < 2200; id++) {
 			const ended = { ...task(id), state: { status: "terminal", outcome: { status: "completed", result: null } } };
 			await commit(storage, [{ type: "task", value: ended as TaskRecord<JsonValue, JsonValue, JsonValue> }]);
 		}
-		expect(storage.sizes).toMatchObject({ tasks: 256, liveTasks: 0 });
+		expect(storage.sizes).toMatchObject({ tasks: 2048, liveTasks: 0 });
 	});
 
 	it("applies a batch stored with commit when it is published, not at its receipt", async () => {
@@ -149,7 +149,7 @@ describe("cached storage", () => {
 			{ type: "task", value: ended(4) },
 		]);
 		// A burst of other ended tasks fills the bounded table.
-		for (let id = 10; id < 300; id++) await commit(storage, [{ type: "task", value: ended(id) }]);
+		for (let id = 10; id < 2200; id++) await commit(storage, [{ type: "task", value: ended(id) }]);
 		expect(storage.sizes).toMatchObject({ awaited: 2, waits: 1 });
 		// Resumed: still held for the phase that reads the outcomes.
 		await commit(storage, [{ type: "task", value: waiting({ status: "running", checkpoint: { phase: "read" } }) }]);
@@ -158,7 +158,7 @@ describe("cached storage", () => {
 		expect(storage.sizes).toMatchObject({ awaited: 2, waits: 1 });
 		// Its next change ends the hold: the records go back to the bounded table, and no wait is left.
 		await commit(storage, [{ type: "task", value: waiting({ status: "running", checkpoint: { phase: "next" } }) }]);
-		expect(storage.sizes).toMatchObject({ awaited: 0, waits: 0, tasks: 256 });
+		expect(storage.sizes).toMatchObject({ awaited: 0, waits: 0, tasks: 2048 });
 		// A wait that ends with its task leaves nothing either.
 		await commit(storage, [
 			{

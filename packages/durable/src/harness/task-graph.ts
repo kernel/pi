@@ -272,7 +272,7 @@ function advance(
 		const subject = blockedSubject(record);
 		mount.records.set(key, subject);
 		const next = nodeOf(record, previous?.conversations ?? [], blocked(subject));
-		if (previous !== undefined && JSON.stringify(next) === JSON.stringify(previous)) continue;
+		if (previous !== undefined && nodesEqual(next, previous)) continue;
 		ops.push(["s", ["tasks", key], next as unknown as JsonValue]);
 		changed.set(key, next);
 	}
@@ -344,4 +344,56 @@ function stateOf(record: AnyTaskRecord): TaskGraphState {
 
 function phaseOf(checkpoint: JsonValue): string {
 	return (checkpoint as { readonly phase: string }).phase;
+}
+
+function nodesEqual(a: TaskGraphNode, b: TaskGraphNode): boolean {
+	if (
+		a.id !== b.id ||
+		a.kind !== b.kind ||
+		a.conversationId !== b.conversationId ||
+		a.owner !== b.owner ||
+		a.background !== b.background ||
+		a.abortRequested !== b.abortRequested ||
+		a.blocked !== b.blocked ||
+		a.conversations.length !== b.conversations.length
+	) {
+		return false;
+	}
+	for (let i = 0; i < a.conversations.length; i++) {
+		if (a.conversations[i] !== b.conversations[i]) return false;
+	}
+	return statesEqual(a.state, b.state);
+}
+
+function statesEqual(a: TaskGraphState, b: TaskGraphState): boolean {
+	if (a.status !== b.status) return false;
+	switch (a.status) {
+		case "pending":
+		case "running":
+			return a.phase === (b as typeof a).phase;
+		case "completing":
+			return a.outcome === (b as typeof a).outcome;
+		case "waiting": {
+			const other = b as typeof a;
+			if (a.phase !== other.phase || a.policy !== other.policy || a.on.length !== other.on.length) return false;
+			for (let i = 0; i < a.on.length; i++) {
+				if (a.on[i] !== other.on[i]) return false;
+			}
+			return true;
+		}
+		case "sleeping": {
+			const other = b as typeof a;
+			if (a.phase !== other.phase || a.until !== other.until) return false;
+			if (a.signals === other.signals) return true;
+			if (a.signals === undefined || other.signals === undefined || a.signals.length !== other.signals.length) {
+				return false;
+			}
+			for (let i = 0; i < a.signals.length; i++) {
+				if (a.signals[i]!.signal !== other.signals[i]!.signal || a.signals[i]!.key !== other.signals[i]!.key) {
+					return false;
+				}
+			}
+			return true;
+		}
+	}
 }
