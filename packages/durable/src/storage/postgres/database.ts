@@ -1,6 +1,13 @@
 /** Values the Postgres storage binds as query parameters. */
 export type PostgresValue = null | boolean | number | string;
 
+/** Optional named-statement query config accepted by `pg.Pool` and compatible drivers. */
+export interface PostgresQueryConfig {
+	readonly name?: string;
+	readonly text: string;
+	readonly values?: PostgresValue[];
+}
+
 export interface PostgresQueryResult<R> {
 	readonly rows: R[];
 	readonly rowCount: number | null;
