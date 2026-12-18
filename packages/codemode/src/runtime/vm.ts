@@ -35,15 +35,37 @@
  * The VM reports `started` with its fingerprint before the script runs, and `idle` with the number of calls issued
  * after each drain, so the host can check a replay step by step.
  */
-import { Intrinsics, JSException, type JSValueHandle, MAX_STACK_SIZE, QuickJS } from "quickjs-wasi";
+import {
+	type HostFunction,
+	Intrinsics,
+	JSException,
+	type JSValueHandle,
+	MAX_STACK_SIZE,
+	QuickJS,
+	type Snapshot,
+} from "quickjs-wasi";
 import type { CodemodeWasmModule } from "../wasm.ts";
-import { PRELUDE_SOURCE } from "./prelude-source.ts";
+import { PRELUDE_SNAPSHOT_SOURCE, PRELUDE_SOURCE } from "./prelude-source.ts";
 import type { HostToWorkerMessage, VmStartData, WorkerToHostMessage } from "./protocol.ts";
 
 export interface VmSession {
 	deliver(message: HostToWorkerMessage): void;
 	/** Releases the VM's wasm instance. The session must not be used afterwards. */
 	dispose(): void;
+}
+
+/**
+ * Reusable post-`lockdown()` snapshot held by a pooled worker. Keyed by `(wasm, memoryLimitBytes,
+ * maxStackSize)` so mismatched limits rebuild instead of restoring an incompatible VM.
+ */
+export interface VmSnapshotCache {
+	entry?: {
+		snapshot: Snapshot;
+		factoryToken: number;
+		wasm: CodemodeWasmModule;
+		memoryLimitBytes: number | undefined;
+		maxStackSize: number;
+	};
 }
 
 export interface StartVmOptions {
@@ -58,6 +80,8 @@ export interface StartVmOptions {
 	maxStackSize?: number;
 	/** Interrupt polls this VM may use, if the launcher counts them; part of the fingerprint. */
 	interruptBudget?: number;
+	/** When supplied, non-deterministic runs reuse a post-`lockdown()` snapshot stored here. */
+	snapshotCache?: VmSnapshotCache;
 	post(message: WorkerToHostMessage): void;
 	shouldInterrupt(): boolean;
 }
@@ -153,8 +177,61 @@ function describeException(error: JSException): string {
 /** Promise jobs run between two `shouldInterrupt` polls while draining the job queue. */
 const JOBS_PER_POLL = 50;
 
+interface CryptoGlobal {
+	getRandomValues(array: Uint32Array): Uint32Array;
+}
+
+function nextRandomSeed(): Uint32Array {
+	const seed = new Uint32Array(4);
+	(globalThis as unknown as { crypto: CryptoGlobal }).crypto.getRandomValues(seed);
+	return seed;
+}
+
 function crashMessage(error: unknown): WorkerToHostMessage {
 	return { type: "crash", message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+}
+
+async function getOrCreateSnapshot(
+	cache: VmSnapshotCache,
+	wasm: CodemodeWasmModule,
+	memoryLimitBytes: number | undefined,
+	maxStackSize: number,
+): Promise<NonNullable<VmSnapshotCache["entry"]>> {
+	const existing = cache.entry;
+	if (
+		existing &&
+		existing.wasm === wasm &&
+		existing.memoryLimitBytes === memoryLimitBytes &&
+		existing.maxStackSize === maxStackSize
+	) {
+		return existing;
+	}
+	const snapVm = await QuickJS.create({
+		wasm,
+		memoryLimit: memoryLimitBytes,
+		maxStackSize,
+		wasi: discardOutput,
+	});
+	try {
+		const bridge = snapVm.newFunction("bridge", () => snapVm.undefined);
+		const factoryHandle = snapVm.evalCode(PRELUDE_SNAPSHOT_SOURCE, "codemode-prelude.js");
+		let factory: JSValueHandle;
+		try {
+			factory = snapVm.callFunction(factoryHandle, snapVm.undefined, bridge);
+		} finally {
+			factoryHandle.dispose();
+		}
+		const factoryToken = snapVm.exportHandle(factory);
+		snapVm.runGC();
+		const snapshot = snapVm.snapshot();
+		factory.dispose();
+		bridge.dispose();
+		const entry = { snapshot, factoryToken, wasm, memoryLimitBytes, maxStackSize };
+		cache.entry = entry;
+		return entry;
+	} finally {
+		snapVm.dispose();
+	}
 }
 
 export async function startVm(options: StartVmOptions): Promise<VmSession> {
@@ -167,16 +244,38 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 		now: deterministic.startedAt,
 		seed: deterministic.seed >>> 0,
 	};
-	const vm = await QuickJS.create({
-		wasm: options.wasm,
-		memoryLimit: data.memoryLimitBytes,
-		// Without a guard, deep recursion overflows the wasm stack and traps instead of throwing a
-		// catchable RangeError.
-		maxStackSize,
-		interruptHandler: options.shouldInterrupt,
-		wasi: clock ? deterministicWasi(clock) : discardOutput,
-		...(clock ? { timezoneOffset: 0, intrinsics: Intrinsics.ALL & ~Intrinsics.WEAK_REF } : {}),
-	});
+	let snapshotEntry: NonNullable<VmSnapshotCache["entry"]> | undefined;
+	if (!clock && options.snapshotCache) {
+		try {
+			snapshotEntry = await getOrCreateSnapshot(
+				options.snapshotCache,
+				options.wasm,
+				data.memoryLimitBytes,
+				maxStackSize,
+			);
+		} catch (error) {
+			post(crashMessage(error));
+			return { deliver: () => {}, dispose: () => {} };
+		}
+	}
+	const vm = snapshotEntry
+		? await QuickJS.restore(snapshotEntry.snapshot, {
+				wasm: options.wasm,
+				memoryLimit: data.memoryLimitBytes,
+				maxStackSize,
+				interruptHandler: options.shouldInterrupt,
+				wasi: discardOutput,
+			})
+		: await QuickJS.create({
+				wasm: options.wasm,
+				memoryLimit: data.memoryLimitBytes,
+				// Without a guard, deep recursion overflows the wasm stack and traps instead of throwing a
+				// catchable RangeError.
+				maxStackSize,
+				interruptHandler: options.shouldInterrupt,
+				wasi: clock ? deterministicWasi(clock) : discardOutput,
+				...(clock ? { timezoneOffset: 0, intrinsics: Intrinsics.ALL & ~Intrinsics.WEAK_REF } : {}),
+			});
 	if (clock) clock.creating = false;
 	let disposed = false;
 	/** Calls the script has issued, tools and globals; reported with every `idle`. */
@@ -251,7 +350,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 
 	try {
 		// Called from the prelude with primitives only.
-		const bridge = vm.newFunction("bridge", (kind, a, b, c) => {
+		const bridgeFn: HostFunction = (kind, a, b, c) => {
 			switch (kind.toString()) {
 				case "call":
 				case "global":
@@ -293,21 +392,43 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 				}
 			}
 			return vm.undefined;
-		});
+		};
 
 		// These handles live as long as the VM, which the caller disposes as a whole.
-		api = vm.withScope((scope) =>
-			scope.escape(
-				vm.callFunction(
-					vm.evalCode(PRELUDE_SOURCE, "codemode-prelude.js"),
-					vm.undefined,
-					bridge,
-					vm.newString(JSON.stringify(data.tools)),
-					vm.newString(JSON.stringify(data.globals)),
-					vm.newString(JSON.stringify(data.store)),
+		if (snapshotEntry) {
+			vm.registerHostCallback("bridge", bridgeFn);
+			const seed = nextRandomSeed();
+			api = vm.withScope((scope) => {
+				const factory = vm.importHandle(snapshotEntry.factoryToken);
+				return scope.escape(
+					vm.callFunction(
+						factory,
+						vm.undefined,
+						vm.newString(JSON.stringify(data.tools)),
+						vm.newString(JSON.stringify(data.globals)),
+						vm.newString(JSON.stringify(data.store)),
+						vm.newNumber(seed[0]),
+						vm.newNumber(seed[1]),
+						vm.newNumber(seed[2]),
+						vm.newNumber(seed[3]),
+					),
+				);
+			});
+		} else {
+			const bridge = vm.newFunction("bridge", bridgeFn);
+			api = vm.withScope((scope) =>
+				scope.escape(
+					vm.callFunction(
+						vm.evalCode(PRELUDE_SOURCE, "codemode-prelude.js"),
+						vm.undefined,
+						bridge,
+						vm.newString(JSON.stringify(data.tools)),
+						vm.newString(JSON.stringify(data.globals)),
+						vm.newString(JSON.stringify(data.store)),
+					),
 				),
-			),
-		);
+			);
+		}
 		settle = api.getProp("settle");
 		const run = api.getProp("run");
 		stalled = api.getProp("stalled");
