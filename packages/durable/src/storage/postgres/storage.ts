@@ -51,7 +51,13 @@ import type {
 	TaskRecord,
 } from "../../types.ts";
 import { nextCursor, type ScanStart, scanStart } from "../scan.ts";
-import type { PostgresPool, PostgresQueryable, PostgresValue } from "./database.ts";
+import type {
+	PostgresPool,
+	PostgresQueryable,
+	PostgresQueryConfig,
+	PostgresQueryResult,
+	PostgresValue,
+} from "./database.ts";
 import { applyPostgresMigrations, DEFAULT_POSTGRES_SCHEMA, quoteIdentifier } from "./migrations.ts";
 
 type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
@@ -59,9 +65,18 @@ type TableName = "conversation" | "entry" | "task" | "submission" | "document";
 type JsonRow = { readonly id: string; readonly record: string };
 type EntryJsonRow = JsonRow & { readonly commit_seq: string };
 type MetadataRow = { readonly next_id: string; readonly next_seq: string };
+type DocumentRevisionRow = {
+	readonly record: string;
+	readonly seq: string | null;
+	readonly kind: DocumentContent["kind"] | null;
+	readonly version: number | null;
+	readonly content: string | null;
+};
 /** A conversation's own entries over one contiguous id range ending at its newest entry, newest-last. */
 type EntryWindow = { ids: EntryId[]; complete: boolean };
 type DocumentState = { readonly record: string; readonly version: number; value: JsonObject; deltasSinceBase: number };
+type CachedAddress = { readonly record: string | null; readonly scope: string };
+type CachedScan = { readonly rows: string[]; readonly scope: string };
 /** One batch after the adapter's own checks, ready for the commit function. */
 type PreparedBatch = {
 	readonly writes: readonly StorageWrite[];
@@ -149,6 +164,11 @@ export interface PostgresStorageOptions {
 	readonly migrate?: boolean;
 	/** The codec must return valid JSON text and decode legacy values when required. Failures never fall back. */
 	readonly codec?: PostgresValueCodec;
+	/**
+	 * Send named prepared statements (`{ name, text, values }`). Defaults to false for compatibility with custom
+	 * `PostgresPool` wrappers and transaction-mode poolers that disallow session-scoped prepared statements.
+	 */
+	readonly preparedStatements?: boolean;
 }
 
 const parseJson = <T>(value: string): T => JSON.parse(value) as T;
@@ -204,10 +224,10 @@ const addressParts = (address: DocumentAddress | DocumentCreate | DocumentRecord
 	};
 };
 
-const addressKey = (address: DocumentAddress | DocumentCreate | DocumentRecord): string => {
-	const parts = addressParts(address);
-	return JSON.stringify([parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue]);
-};
+const addressKey = (parts: ReturnType<typeof addressParts>): string =>
+	JSON.stringify([parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue]);
+
+const scopeKey = (scope: ScopeColumns): string => `${scope.scopeKind}:${scope.ownerId}`;
 
 const isAliveAt = (record: DocumentRecord, at: DocumentPoint): boolean => {
 	if (at === "current") return record.retiredAt === undefined;
@@ -220,8 +240,74 @@ const isCurrentOnly = (record: DocumentRecord): boolean =>
 /** Entries loaded per conversation on first use, and the most kept as commits extend the window. */
 const ENTRY_WINDOW_LOAD = 256;
 const ENTRY_WINDOW_MAX = 1024;
+const CACHE_MAX_ENTRIES = 4096;
+const CODEC_CONCURRENCY = 16;
 
 const requestKey = (conversationId: ConversationId, requestId: string): string => `${conversationId}:${requestId}`;
+
+/** Short schema-scoped prefix keeping Postgres prepared statement names unique and well below 63 bytes. */
+const statementPrefix = (schema: string): string => {
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < schema.length; i++) {
+		hash ^= schema.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return `p_${(hash >>> 0).toString(16).padStart(8, "0")}_`;
+};
+
+const lruGet = <K, V>(map: Map<K, V>, key: K): V | undefined => {
+	const value = map.get(key);
+	if (value !== undefined) {
+		map.delete(key);
+		map.set(key, value);
+	}
+	return value;
+};
+
+const lruSet = <K, V>(map: Map<K, V>, key: K, value: V, max = CACHE_MAX_ENTRIES): [K, V] | undefined => {
+	if (map.has(key)) {
+		map.delete(key);
+		map.set(key, value);
+		return undefined;
+	}
+	map.set(key, value);
+	if (map.size <= max) return undefined;
+	const oldestKey = map.keys().next().value as K;
+	const oldestValue = map.get(oldestKey)!;
+	map.delete(oldestKey);
+	return [oldestKey, oldestValue];
+};
+
+/** Maps `items` with at most `limit` in flight, preserving order and waiting for active calls before rejecting. */
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	limit: number,
+	fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let next = 0;
+	let failed = false;
+	let firstError: unknown;
+	const worker = async (): Promise<void> => {
+		while (!failed) {
+			const index = next++;
+			if (index >= items.length) return;
+			try {
+				results[index] = await fn(items[index]!, index);
+			} catch (error) {
+				if (!failed) {
+					failed = true;
+					firstError = error;
+				}
+				return;
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+	if (failed) throw firstError;
+	return results;
+}
 
 /** Index of the first element greater than `value` in an ascending array. */
 const upperBound = (values: readonly number[], value: number): number => {
@@ -230,6 +316,18 @@ const upperBound = (values: readonly number[], value: number): number => {
 	while (low < high) {
 		const middle = (low + high) >>> 1;
 		if (values[middle] <= value) low = middle + 1;
+		else high = middle;
+	}
+	return low;
+};
+
+/** Index of the first element greater than or equal to `value` in an ascending array. */
+const lowerBound = (values: readonly number[], value: number): number => {
+	let low = 0;
+	let high = values.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (values[middle] < value) low = middle + 1;
 		else high = middle;
 	}
 	return low;
@@ -264,6 +362,8 @@ export class PostgresStorage implements Storage {
 	private readonly owner: string;
 	private readonly schema: string;
 	private readonly codec: PostgresValueCodec | undefined;
+	private readonly preparedStatements: boolean;
+	private readonly stmtPrefix: string;
 	private readonly tables: Tables;
 	private nextId: number;
 	/** The sequence the next commit takes. This storage is the session's only writer, so it advances by one per commit. */
@@ -289,8 +389,11 @@ export class PostgresStorage implements Storage {
 	private readonly entryWindows = new Map<ConversationId, EntryWindow>();
 	private readonly headMarkers = new Map<ConversationId, EntryId[]>();
 	private readonly documentStates = new Map<DocumentId, DocumentState>();
-	private documentScans = new Map<string, string[]>();
-	private documentAddresses = new Map<string, string>();
+	private readonly documentScopes = new Map<DocumentId, ScopeColumns>();
+	private documentScans = new Map<string, CachedScan>();
+	private scanKeysByScope = new Map<string, Set<string>>();
+	private documentAddresses = new Map<string, CachedAddress>();
+	private addressKeysByScope = new Map<string, Set<string>>();
 	private admitted = 0;
 	private commitEpoch = 0;
 	/** Commit calls sent and not yet absorbed: a read answered meanwhile may or may not have seen their batches. */
@@ -306,6 +409,7 @@ export class PostgresStorage implements Storage {
 			nextId: number;
 			nextSeq: number;
 			codec?: PostgresValueCodec;
+			preparedStatements?: boolean;
 		},
 	) {
 		this.pool = pool;
@@ -313,6 +417,8 @@ export class PostgresStorage implements Storage {
 		this.owner = options.owner;
 		this.schema = options.schema;
 		this.codec = options.codec;
+		this.preparedStatements = options.preparedStatements ?? false;
+		this.stmtPrefix = statementPrefix(options.schema);
 		this.nextId = options.nextId;
 		this.nextSeq = options.nextSeq;
 		const schema = quoteIdentifier(options.schema);
@@ -352,6 +458,7 @@ export class PostgresStorage implements Storage {
 			nextId: Number(metadata.next_id),
 			nextSeq: Number(metadata.next_seq),
 			codec: options.codec,
+			preparedStatements: options.preparedStatements,
 		});
 	}
 
@@ -401,7 +508,9 @@ export class PostgresStorage implements Storage {
 					this.committing++;
 					try {
 						const row = (
-							await this.pool.query<{ readonly result: string }>(
+							await this.query<{ readonly result: string }>(
+								this.pool,
+								"commit",
 								`SELECT ${this.commitFunction}($1, $2, $3, $4, $5::json)::text AS result`,
 								[
 									this.session,
@@ -473,9 +582,9 @@ export class PostgresStorage implements Storage {
 	private async encodeBatch(writes: readonly StorageWrite[], documents: DocumentWrites): Promise<string> {
 		const claims = new Map<Id<string>, TableName>();
 		const conversations: unknown[] = [];
-		const entries: unknown[] = [];
-		const tasks = new Map<Id<string>, unknown>();
-		const submissions = new Map<Id<string>, unknown>();
+		const entryWrites: Extract<StorageWrite, { readonly type: "entry" }>["value"][] = [];
+		const taskWrites = new Map<Id<string>, Extract<StorageWrite, { readonly type: "task" }>["value"]>();
+		const submissionWrites = new Map<Id<string>, Extract<StorageWrite, { readonly type: "submission" }>["value"]>();
 		for (const write of writes) {
 			switch (write.type) {
 				case "conversation":
@@ -489,34 +598,15 @@ export class PostgresStorage implements Storage {
 					break;
 				case "entry":
 					claims.set(write.value.id, "entry");
-					entries.push({
-						id: write.value.id,
-						conversation_id: write.value.conversationId,
-						head: write.value.head ?? null,
-						record: await this.encodeValue("entries", write.value.id, encodeJson(write.value)),
-					});
+					entryWrites.push(write.value);
 					break;
 				case "task":
 					claims.set(write.value.id, "task");
-					tasks.set(write.value.id, {
-						id: write.value.id,
-						conversation_id: write.value.conversationId,
-						kind: encodeIndexedString(write.value.kind),
-						status: write.value.state.status,
-						abort_requested: write.value.abortRequested,
-						background: write.value.background,
-						record: await this.encodeValue("tasks", write.value.id, encodeJson(write.value)),
-					});
+					taskWrites.set(write.value.id, write.value);
 					break;
 				case "submission":
 					claims.set(write.value.id, "submission");
-					submissions.set(write.value.id, {
-						id: write.value.id,
-						conversation_id: write.value.conversationId,
-						request_id: write.value.requestId === undefined ? null : encodeIndexedString(write.value.requestId),
-						status: write.value.status,
-						record: await this.encodeValue("submissions", write.value.id, encodeJson(write.value)),
-					});
+					submissionWrites.set(write.value.id, write.value);
 					break;
 				case "document.create":
 				case "document.copy":
@@ -526,12 +616,52 @@ export class PostgresStorage implements Storage {
 			}
 		}
 		for (const id of documents.claims) claims.set(id, "document");
+		const finalTasks = [...taskWrites.values()];
+		const finalSubmissions = [...submissionWrites.values()];
+		const encodeItems: readonly {
+			readonly table: "entries" | "tasks" | "submissions";
+			readonly id: number;
+			readonly json: string;
+		}[] = [
+			...entryWrites.map((value) => ({ table: "entries" as const, id: value.id, json: encodeJson(value) })),
+			...finalTasks.map((value) => ({ table: "tasks" as const, id: value.id, json: encodeJson(value) })),
+			...finalSubmissions.map((value) => ({ table: "submissions" as const, id: value.id, json: encodeJson(value) })),
+		];
+		const encodedRecords =
+			this.codec === undefined
+				? encodeItems.map((item) => item.json)
+				: await mapWithConcurrency(encodeItems, CODEC_CONCURRENCY, (item) =>
+						this.encodeValue(item.table, item.id, item.json),
+					);
+		let offset = 0;
+		const entries = entryWrites.map((value) => ({
+			id: value.id,
+			conversation_id: value.conversationId,
+			head: value.head ?? null,
+			record: encodedRecords[offset++]!,
+		}));
+		const tasks = finalTasks.map((value) => ({
+			id: value.id,
+			conversation_id: value.conversationId,
+			kind: encodeIndexedString(value.kind),
+			status: value.state.status,
+			abort_requested: value.abortRequested,
+			background: value.background,
+			record: encodedRecords[offset++]!,
+		}));
+		const submissions = finalSubmissions.map((value) => ({
+			id: value.id,
+			conversation_id: value.conversationId,
+			request_id: value.requestId === undefined ? null : encodeIndexedString(value.requestId),
+			status: value.status,
+			record: encodedRecords[offset++]!,
+		}));
 		return encodeJson({
 			claims: [...claims].map(([id, type]) => ({ id, type })),
 			conversations,
 			entries,
-			tasks: [...tasks.values()],
-			submissions: [...submissions.values()],
+			tasks,
+			submissions,
 			documents: documents.rows,
 		});
 	}
@@ -557,11 +687,17 @@ export class PostgresStorage implements Storage {
 			const scan = scanSql(start);
 			const params: PostgresValue[] = [this.session];
 			const clauses = ["session_id = $1", `id ${scan.comparator} $${params.push(scan.param)}`];
+			let mask = start.order === "ascending" ? 1 : 0;
 			if (query.ownerConversationId !== undefined) {
+				mask |= 2;
 				clauses.push(`owner_conversation_id = $${params.push(query.ownerConversationId)}`);
 			}
-			if (query.ownerTaskId !== undefined) clauses.push(`owner_task_id = $${params.push(query.ownerTaskId)}`);
+			if (query.ownerTaskId !== undefined) {
+				mask |= 4;
+				clauses.push(`owner_task_id = $${params.push(query.ownerTaskId)}`);
+			}
 			const rows = await this.records(
+				`sc_${mask}`,
 				`SELECT id, record::text AS record FROM ${this.tables.conversations} WHERE ${clauses.join(" AND ")}
 					ORDER BY id ${scan.direction} LIMIT $${params.push(limit + 1)}`,
 				params,
@@ -619,17 +755,18 @@ export class PostgresStorage implements Storage {
 			conversation = await this.readConversation(conversationId);
 			if (conversation === undefined) throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
 		}
-		let stored = this.entries.get(id);
+		let stored = lruGet(this.entries, id);
 		if (stored === undefined) {
 			const row = (
 				await this.entryRows(
+					"en_id",
 					`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE session_id = $1 AND id = $2`,
 					[this.session, id],
 				)
 			).rows[0];
 			if (row === undefined) return undefined;
 			stored = { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) };
-			this.entries.set(id, stored);
+			lruSet(this.entries, id, stored);
 		}
 		const entry = parseJson<EntryRecord>(stored.record);
 		if (conversation !== undefined) {
@@ -654,8 +791,23 @@ export class PostgresStorage implements Storage {
 		while (true) {
 			const ids = await this.headMarkerIds(conversation.id);
 			const index = upperBound(ids, upper) - 1;
-			if (index >= 0)
-				return parseJson<EntryRecord & { readonly head: EntryId }>(this.entries.get(ids[index])!.record);
+			if (index >= 0) {
+				const headId = ids[index]!;
+				let stored = lruGet(this.entries, headId);
+				if (stored === undefined) {
+					const row = (
+						await this.entryRows(
+							"en_id",
+							`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE session_id = $1 AND id = $2`,
+							[this.session, headId],
+						)
+					).rows[0];
+					if (row === undefined) throw new Error(`Missing head marker entry: ${headId}`);
+					stored = { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) };
+					lruSet(this.entries, headId, stored);
+				}
+				return parseJson<EntryRecord & { readonly head: EntryId }>(stored.record);
+			}
 			if (conversation.parent === undefined) return undefined;
 			upper = Math.min(upper, conversation.parent.at);
 			conversation = (await this.readConversation(conversation.parent.conversationId))!;
@@ -664,11 +816,12 @@ export class PostgresStorage implements Storage {
 
 	/** Every head marker of one conversation, ascending; loaded once, extended by commits. */
 	private async headMarkerIds(conversationId: ConversationId): Promise<EntryId[]> {
-		let ids = this.headMarkers.get(conversationId);
+		let ids = lruGet(this.headMarkers, conversationId);
 		if (ids !== undefined) return ids;
 		const epoch = this.commitEpoch;
 		const rows = (
 			await this.entryRows(
+				"hm_cv",
 				`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries}
 					WHERE session_id = $1 AND conversation_id = $2 AND head IS NOT NULL ORDER BY id`,
 				[this.session, conversationId],
@@ -677,10 +830,10 @@ export class PostgresStorage implements Storage {
 		ids = [];
 		for (const row of rows) {
 			const entry = parseJson<EntryRecord>(row.record);
-			this.entries.set(entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
+			lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
 			ids.push(entry.id);
 		}
-		if (this.cacheCurrent(epoch)) this.headMarkers.set(conversationId, ids);
+		if (this.cacheCurrent(epoch)) lruSet(this.headMarkers, conversationId, ids);
 		return ids;
 	}
 
@@ -708,8 +861,8 @@ export class PostgresStorage implements Storage {
 	}
 
 	/**
-	 * Oldest first: the fork chain's segments from the root conversation forward, each up to its fork point. Read
-	 * from the database; the entry window serves the newest-first scans the harness runs on every request.
+	 * Oldest first: the fork chain's segments from the root conversation forward, each up to its fork point. Uses an
+	 * already-cached entry window when it covers the requested range start.
 	 */
 	private async readEntriesAscending(
 		query: EntryQuery,
@@ -731,11 +884,45 @@ export class PostgresStorage implements Storage {
 		if (after !== undefined) lower = Math.max(lower ?? after + 1, after + 1);
 		const values: EntryRecord[] = [];
 		for (const segment of segments.reverse()) {
+			let segmentLower = lower;
+			const window = lruGet(this.entryWindows, segment.conversationId);
+			const windowCovers =
+				window !== undefined &&
+				(window.complete || (window.ids.length > 0 && lower !== undefined && lower >= window.ids[0]!));
+			if (windowCovers) {
+				let index = lower === undefined ? 0 : lowerBound(window.ids, lower);
+				let evicted = false;
+				for (; index < window.ids.length && values.length <= limit; index++) {
+					const id = window.ids[index]!;
+					if (segment.upper !== undefined && id > segment.upper) break;
+					const cached = lruGet(this.entries, id);
+					if (cached === undefined) {
+						window.ids.splice(0, index + 1);
+						window.complete = false;
+						segmentLower = id;
+						evicted = true;
+						break;
+					}
+					values.push(parseJson<EntryRecord>(cached.record));
+				}
+				if (!evicted) {
+					if (values.length > limit) break;
+					continue;
+				}
+			}
 			const params: PostgresValue[] = [this.session, segment.conversationId];
 			const clauses = ["session_id = $1", "conversation_id = $2"];
-			if (lower !== undefined) clauses.push(`id >= $${params.push(lower)}`);
-			if (segment.upper !== undefined) clauses.push(`id <= $${params.push(segment.upper)}`);
+			let mask = 0;
+			if (segmentLower !== undefined) {
+				mask |= 1;
+				clauses.push(`id >= $${params.push(segmentLower)}`);
+			}
+			if (segment.upper !== undefined) {
+				mask |= 2;
+				clauses.push(`id <= $${params.push(segment.upper)}`);
+			}
 			const rows = await this.records(
+				`ea_${mask}`,
 				`SELECT id, record::text AS record FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
 					ORDER BY id ASC LIMIT $${params.push(limit + 1 - values.length)}`,
 				params,
@@ -751,7 +938,8 @@ export class PostgresStorage implements Storage {
 	/**
 	 * Up to `limit` of one conversation's own entries with ids in `[min, upper]`, newest first. Served from the
 	 * conversation's window when it covers the range; otherwise the part below the window is read, and extends
-	 * the window when it is contiguous with it.
+	 * the window when it is contiguous with it. Small cold scans (`limit <= 2`, e.g. `latestEntryId()`) bypass
+	 * the 256-entry preload so they do not decode entries they will not return.
 	 */
 	private async entriesBelow(
 		conversationId: ConversationId,
@@ -759,26 +947,76 @@ export class PostgresStorage implements Storage {
 		upper: number | undefined,
 		limit: number,
 	): Promise<EntryRecord[]> {
-		const window = await this.entryWindow(conversationId);
+		let window = lruGet(this.entryWindows, conversationId);
+		if (window === undefined && limit <= 2) {
+			const params: PostgresValue[] = [this.session, conversationId];
+			const clauses = ["session_id = $1", "conversation_id = $2"];
+			let mask = 0;
+			if (min !== undefined) {
+				mask |= 1;
+				clauses.push(`id >= $${params.push(min)}`);
+			}
+			if (upper !== undefined) {
+				mask |= 2;
+				clauses.push(`id <= $${params.push(upper)}`);
+			}
+			const epoch = this.commitEpoch;
+			const rows = (
+				await this.entryRows(
+					`eb_${mask}`,
+					`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
+						ORDER BY id DESC LIMIT $${params.push(limit)}`,
+					params,
+				)
+			).rows;
+			const fetched = rows.map((row) => ({ entry: parseJson<EntryRecord>(row.record), row }));
+			for (const { entry, row } of fetched) {
+				lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
+			}
+			if (min === undefined && upper === undefined && this.cacheCurrent(epoch)) {
+				lruSet(this.entryWindows, conversationId, {
+					ids: fetched.map(({ entry }) => entry.id).reverse(),
+					complete: fetched.length < limit,
+				});
+			}
+			return fetched.map(({ entry }) => entry);
+		}
+		window ??= await this.entryWindow(conversationId);
 		const out: EntryRecord[] = [];
 		let index = upper === undefined ? window.ids.length - 1 : upperBound(window.ids, upper) - 1;
+		let evictedAt: number | undefined;
 		for (; index >= 0 && out.length < limit; index--) {
-			const id = window.ids[index];
+			const id = window.ids[index]!;
 			if (min !== undefined && id < min) return out;
-			out.push(parseJson<EntryRecord>(this.entries.get(id)!.record));
+			const cached = lruGet(this.entries, id);
+			if (cached === undefined) {
+				window.ids.splice(0, index + 1);
+				window.complete = false;
+				evictedAt = id;
+				break;
+			}
+			out.push(parseJson<EntryRecord>(cached.record));
 		}
-		if (out.length >= limit || window.complete) return out;
+		if (out.length >= limit || (evictedAt === undefined && window.complete)) return out;
 		const oldest = window.ids[0];
-		const belowWindow = upper === undefined || oldest === undefined || upper >= oldest;
-		const dbUpper = belowWindow && oldest !== undefined ? oldest - 1 : upper;
+		const belowWindow = evictedAt === undefined && (upper === undefined || oldest === undefined || upper >= oldest);
+		const dbUpper = evictedAt !== undefined ? evictedAt : belowWindow && oldest !== undefined ? oldest - 1 : upper;
 		const params: PostgresValue[] = [this.session, conversationId];
 		const clauses = ["session_id = $1", "conversation_id = $2"];
-		if (min !== undefined) clauses.push(`id >= $${params.push(min)}`);
-		if (dbUpper !== undefined) clauses.push(`id <= $${params.push(dbUpper)}`);
+		let mask = 0;
+		if (min !== undefined) {
+			mask |= 1;
+			clauses.push(`id >= $${params.push(min)}`);
+		}
+		if (dbUpper !== undefined) {
+			mask |= 2;
+			clauses.push(`id <= $${params.push(dbUpper)}`);
+		}
 		const wanted = limit - out.length;
 		const epoch = this.commitEpoch;
 		const rows = (
 			await this.entryRows(
+				`eb_${mask}`,
 				`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
 					ORDER BY id DESC LIMIT $${params.push(wanted)}`,
 				params,
@@ -789,7 +1027,7 @@ export class PostgresStorage implements Storage {
 			// Contiguous with the window: keep these so a later scan of the same range needs no read. Fewer rows
 			// than asked for, with no lower bound cutting them off, means the conversation starts here.
 			for (const { entry, row } of fetched) {
-				this.entries.set(entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
+				lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
 			}
 			window.ids.unshift(...fetched.map(({ entry }) => entry.id).reverse());
 			if (fetched.length < wanted && min === undefined) window.complete = true;
@@ -800,11 +1038,12 @@ export class PostgresStorage implements Storage {
 
 	/** The conversation's entry window, loaded from its newest entries on first use. */
 	private async entryWindow(conversationId: ConversationId): Promise<EntryWindow> {
-		let window = this.entryWindows.get(conversationId);
+		let window = lruGet(this.entryWindows, conversationId);
 		if (window !== undefined) return window;
 		const epoch = this.commitEpoch;
 		const rows = (
 			await this.entryRows(
+				"ew_cv",
 				`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries}
 					WHERE session_id = $1 AND conversation_id = $2 ORDER BY id DESC LIMIT $3`,
 				[this.session, conversationId, ENTRY_WINDOW_LOAD + 1],
@@ -813,11 +1052,11 @@ export class PostgresStorage implements Storage {
 		const ids: EntryId[] = [];
 		for (const row of rows.slice(0, ENTRY_WINDOW_LOAD).reverse()) {
 			const entry = parseJson<EntryRecord>(row.record);
-			this.entries.set(entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
+			lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
 			ids.push(entry.id);
 		}
 		window = { ids, complete: rows.length <= ENTRY_WINDOW_LOAD };
-		if (this.cacheCurrent(epoch)) this.entryWindows.set(conversationId, window);
+		if (this.cacheCurrent(epoch)) lruSet(this.entryWindows, conversationId, window);
 		return window;
 	}
 
@@ -832,18 +1071,18 @@ export class PostgresStorage implements Storage {
 		for (const write of writes) {
 			switch (write.type) {
 				case "conversation":
-					this.conversations.set(write.value.id, parseJson<ConversationRecord>(encodeJson(write.value)));
+					lruSet(this.conversations, write.value.id, parseJson<ConversationRecord>(encodeJson(write.value)));
 					break;
 				case "task":
-					this.tasks.set(write.value.id, encodeJson(write.value));
+					lruSet(this.tasks, write.value.id, encodeJson(write.value));
 					break;
 				case "submission":
 					this.rememberSubmission(encodeJson(write.value));
 					break;
 				case "entry": {
 					const record = encodeJson(write.value);
-					this.entries.set(write.value.id, { record, commitSeq: seq });
-					const window = this.entryWindows.get(write.value.conversationId);
+					lruSet(this.entries, write.value.id, { record, commitSeq: seq });
+					const window = lruGet(this.entryWindows, write.value.conversationId);
 					if (window !== undefined) {
 						window.ids.push(write.value.id);
 						if (window.ids.length > ENTRY_WINDOW_MAX) {
@@ -855,7 +1094,7 @@ export class PostgresStorage implements Storage {
 						}
 					}
 					if (write.value.head !== undefined)
-						this.headMarkers.get(write.value.conversationId)?.push(write.value.id);
+						lruGet(this.headMarkers, write.value.conversationId)?.push(write.value.id);
 					break;
 				}
 				default:
@@ -870,8 +1109,9 @@ export class PostgresStorage implements Storage {
 			}
 			const state = this.documentStates.get(id);
 			const record = created !== undefined ? encodeJson(created) : state?.record;
+			if (created !== undefined) lruSet(this.documentScopes, id, scopeColumns(created.scope));
 			if (content?.kind === "base" && record !== undefined) {
-				this.documentStates.set(id, {
+				lruSet(this.documentStates, id, {
 					record,
 					version: content.version,
 					value: parseJson<JsonObject>(encodeJson(content.value)),
@@ -886,54 +1126,96 @@ export class PostgresStorage implements Storage {
 		}
 		// Creating or retiring a document changes what an address or scope scan in its scope resolves to. A
 		// retirement of a document whose scope is not known here invalidates every scope.
+		let clearAll = false;
 		for (const [id, { created, retired }] of documents.applied) {
 			if (created === undefined && !retired) continue;
 			const scope = created !== undefined ? scopeColumns(created.scope) : this.cachedDocumentScope(id);
 			if (scope === undefined) {
-				this.documentScans = new Map();
-				this.documentAddresses = new Map();
+				clearAll = true;
 				break;
 			}
-			const scanPrefix = `${scope.scopeKind}:${scope.ownerId}:`;
-			for (const key of [...this.documentScans.keys()])
-				if (key.startsWith(scanPrefix)) this.documentScans.delete(key);
-			const addressMark = `,"${scope.scopeKind}",${scope.ownerId},`;
-			for (const key of [...this.documentAddresses.keys()])
-				if (key.includes(addressMark)) this.documentAddresses.delete(key);
+			this.invalidateScope(scope);
+		}
+		if (clearAll) {
+			this.documentScans = new Map();
+			this.scanKeysByScope = new Map();
+			this.documentAddresses = new Map();
+			this.addressKeysByScope = new Map();
+		}
+		for (const [id, { retired }] of documents.applied) {
+			if (retired) this.documentScopes.delete(id);
 		}
 	}
 
-	/** The scope of a document this storage has a record for, from its state or address caches. */
+	/** The scope of a document this storage has a record for, from `documentScopes`. */
 	private cachedDocumentScope(id: DocumentId): ScopeColumns | undefined {
-		const state = this.documentStates.get(id);
-		if (state !== undefined) return scopeColumns(parseJson<DocumentRecord>(state.record).scope);
-		for (const record of this.documentAddresses.values()) {
-			const parsed = parseJson<DocumentRecord>(record);
-			if (parsed.id === id) return scopeColumns(parsed.scope);
+		return lruGet(this.documentScopes, id);
+	}
+
+	private setDocumentAddress(key: string, record: string | null, scope: string): void {
+		const evicted = lruSet(this.documentAddresses, key, { record, scope });
+		let keys = this.addressKeysByScope.get(scope);
+		if (keys === undefined) {
+			keys = new Set();
+			this.addressKeysByScope.set(scope, keys);
 		}
-		return undefined;
+		keys.add(key);
+		if (evicted !== undefined) this.removeScopeKey(this.addressKeysByScope, evicted[1].scope, evicted[0]);
+	}
+
+	private setDocumentScan(key: string, rows: string[], scope: string): void {
+		const evicted = lruSet(this.documentScans, key, { rows, scope });
+		let keys = this.scanKeysByScope.get(scope);
+		if (keys === undefined) {
+			keys = new Set();
+			this.scanKeysByScope.set(scope, keys);
+		}
+		keys.add(key);
+		if (evicted !== undefined) this.removeScopeKey(this.scanKeysByScope, evicted[1].scope, evicted[0]);
+	}
+
+	private removeScopeKey(index: Map<string, Set<string>>, scope: string, key: string): void {
+		const keys = index.get(scope);
+		if (keys === undefined) return;
+		keys.delete(key);
+		if (keys.size === 0) index.delete(scope);
+	}
+
+	private invalidateScope(scope: ScopeColumns): void {
+		const sKey = scopeKey(scope);
+		const scanKeys = this.scanKeysByScope.get(sKey);
+		if (scanKeys !== undefined) {
+			for (const key of scanKeys) this.documentScans.delete(key);
+			this.scanKeysByScope.delete(sKey);
+		}
+		const addressKeys = this.addressKeysByScope.get(sKey);
+		if (addressKeys !== undefined) {
+			for (const key of addressKeys) this.documentAddresses.delete(key);
+			this.addressKeysByScope.delete(sKey);
+		}
 	}
 
 	private rememberSubmission(record: string): void {
 		const submission = parseJson<SubmissionRecord>(record);
-		this.submissions.set(submission.id, record);
+		lruSet(this.submissions, submission.id, record);
 		if (submission.requestId !== undefined) {
-			this.submissionsByRequest.set(requestKey(submission.conversationId, submission.requestId), submission.id);
+			lruSet(this.submissionsByRequest, requestKey(submission.conversationId, submission.requestId), submission.id);
 		}
 	}
 
 	task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
 		return this.admit(async () => {
-			const cached = this.tasks.get(id);
+			const cached = lruGet(this.tasks, id);
 			if (cached !== undefined) return parseJson<StoredTask>(cached);
 			const epoch = this.commitEpoch;
 			const [record] = await this.records(
+				"tk_id",
 				`SELECT id, record::text AS record FROM ${this.tables.tasks} WHERE session_id = $1 AND id = $2`,
 				[this.session, id],
 				undefined,
 				"tasks",
 			);
-			if (record !== undefined && this.cacheCurrent(epoch)) this.tasks.set(id, record);
+			if (record !== undefined && this.cacheCurrent(epoch)) lruSet(this.tasks, id, record);
 			return record === undefined ? undefined : parseJson<StoredTask>(record);
 		});
 	}
@@ -949,15 +1231,29 @@ export class PostgresStorage implements Storage {
 			const scan = scanSql(start);
 			const params: PostgresValue[] = [this.session];
 			const clauses = ["session_id = $1", `id ${scan.comparator} $${params.push(scan.param)}`];
-			if (query.conversationId !== undefined)
+			let mask = start.order === "ascending" ? 1 : 0;
+			if (query.conversationId !== undefined) {
+				mask |= 2;
 				clauses.push(`conversation_id = $${params.push(query.conversationId)}`);
-			if (query.kind !== undefined) clauses.push(`kind = $${params.push(encodeIndexedString(query.kind))}`);
-			if (query.status !== undefined) clauses.push(`status = $${params.push(query.status)}`);
+			}
+			if (query.kind !== undefined) {
+				mask |= 4;
+				clauses.push(`kind = $${params.push(encodeIndexedString(query.kind))}`);
+			}
+			if (query.status !== undefined) {
+				mask |= 8;
+				clauses.push(`status = $${params.push(query.status)}`);
+			}
 			if (query.abortRequested !== undefined) {
+				mask |= 16;
 				clauses.push(`abort_requested = $${params.push(query.abortRequested)}`);
 			}
-			if (query.background !== undefined) clauses.push(`background = $${params.push(query.background)}`);
+			if (query.background !== undefined) {
+				mask |= 32;
+				clauses.push(`background = $${params.push(query.background)}`);
+			}
 			const rows = await this.records(
+				`st_${mask}`,
 				`SELECT id, record::text AS record FROM ${this.tables.tasks} WHERE ${clauses.join(" AND ")}
 					ORDER BY id ${scan.direction} LIMIT $${params.push(limit + 1)}`,
 				params,
@@ -970,10 +1266,11 @@ export class PostgresStorage implements Storage {
 
 	submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
 		return this.admit(async () => {
-			const cached = this.submissions.get(id);
+			const cached = lruGet(this.submissions, id);
 			if (cached !== undefined) return parseJson<SubmissionRecord>(cached);
 			const epoch = this.commitEpoch;
 			const [record] = await this.records(
+				"sb_id",
 				`SELECT id, record::text AS record FROM ${this.tables.submissions} WHERE session_id = $1 AND id = $2`,
 				[this.session, id],
 				undefined,
@@ -995,10 +1292,17 @@ export class PostgresStorage implements Storage {
 			const scan = scanSql(start);
 			const params: PostgresValue[] = [this.session];
 			const clauses = ["session_id = $1", `id ${scan.comparator} $${params.push(scan.param)}`];
-			if (query.conversationId !== undefined)
+			let mask = start.order === "ascending" ? 1 : 0;
+			if (query.conversationId !== undefined) {
+				mask |= 2;
 				clauses.push(`conversation_id = $${params.push(query.conversationId)}`);
-			if (query.status !== undefined) clauses.push(`status = $${params.push(query.status)}`);
+			}
+			if (query.status !== undefined) {
+				mask |= 4;
+				clauses.push(`status = $${params.push(query.status)}`);
+			}
 			const rows = await this.records(
+				`ss_${mask}`,
 				`SELECT id, record::text AS record FROM ${this.tables.submissions} WHERE ${clauses.join(" AND ")}
 					ORDER BY id ${scan.direction} LIMIT $${params.push(limit + 1)}`,
 				params,
@@ -1016,12 +1320,13 @@ export class PostgresStorage implements Storage {
 	): Promise<SubmissionRecord | undefined> {
 		return this.admit(async () => {
 			const key = requestKey(conversationId, requestId);
-			const cachedId = this.submissionsByRequest.get(key);
+			const cachedId = lruGet(this.submissionsByRequest, key);
 			if (cachedId === null) return undefined;
-			const cached = cachedId === undefined ? undefined : this.submissions.get(cachedId);
+			const cached = cachedId === undefined ? undefined : lruGet(this.submissions, cachedId);
 			if (cached !== undefined) return parseJson<SubmissionRecord>(cached);
 			const epoch = this.commitEpoch;
 			const [record] = await this.records(
+				"sb_req",
 				`SELECT id, record::text AS record FROM ${this.tables.submissions}
 					WHERE session_id = $1 AND conversation_id = $2 AND request_id = $3`,
 				[this.session, conversationId, encodeIndexedString(requestId)],
@@ -1030,7 +1335,7 @@ export class PostgresStorage implements Storage {
 			);
 			if (this.cacheCurrent(epoch)) {
 				if (record !== undefined) this.rememberSubmission(record);
-				else this.submissionsByRequest.set(key, null);
+				else lruSet(this.submissionsByRequest, key, null);
 			}
 			return record === undefined ? undefined : parseJson<SubmissionRecord>(record);
 		});
@@ -1038,12 +1343,13 @@ export class PostgresStorage implements Storage {
 
 	findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined> {
 		return this.admit(async () => {
-			const key = at === "current" ? addressKey(address) : undefined;
-			if (key !== undefined) {
-				const cached = this.documentAddresses.get(key);
-				if (cached !== undefined) return parseJson<DocumentRecord>(cached);
-			}
 			const parts = addressParts(address);
+			const key = at === "current" ? addressKey(parts) : undefined;
+			if (key !== undefined) {
+				const cached = lruGet(this.documentAddresses, key);
+				if (cached !== undefined)
+					return cached.record === null ? undefined : parseJson<DocumentRecord>(cached.record);
+			}
 			const params: PostgresValue[] = [
 				this.session,
 				parts.kind,
@@ -1057,23 +1363,31 @@ export class PostgresStorage implements Storage {
 					? "retired_at IS NULL"
 					: `created_at <= $${params.push(at)} AND (retired_at IS NULL OR retired_at > $${params.length})`;
 			const epoch = this.commitEpoch;
-			const [record] = await this.records(
+			const [row] = await this.recordRows(
+				at === "current" ? "fd_cur" : "fd_at",
 				`SELECT id, record::text AS record FROM ${this.tables.documents}
 					WHERE session_id = $1 AND kind = $2 AND scope_kind = $3 AND owner_id = $4 AND family = $5
 					AND key_value = $6 AND ${alive}
 					ORDER BY created_at DESC LIMIT 1`,
 				params,
 			);
-			if (key !== undefined && record !== undefined && this.cacheCurrent(epoch))
-				this.documentAddresses.set(key, record);
-			return record === undefined ? undefined : parseJson<DocumentRecord>(record);
+			if (key !== undefined && this.cacheCurrent(epoch)) {
+				this.setDocumentAddress(key, row?.record ?? null, scopeKey(parts));
+				if (row !== undefined) {
+					lruSet(this.documentScopes, idFromNumber<DocumentId>(row.id), {
+						scopeKind: parts.scopeKind,
+						ownerId: parts.ownerId,
+					});
+				}
+			}
+			return row === undefined ? undefined : parseJson<DocumentRecord>(row.record);
 		});
 	}
 
 	document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined> {
 		return this.admit(async () => {
 			if (at === "current") {
-				const state = this.documentStates.get(id);
+				const state = lruGet(this.documentStates, id);
 				if (state !== undefined) {
 					return {
 						record: parseJson<DocumentRecord>(state.record),
@@ -1086,7 +1400,8 @@ export class PostgresStorage implements Storage {
 			const epoch = this.commitEpoch;
 			const stored = await this.materializeDocument(id, at);
 			if (at === "current" && stored !== undefined && this.cacheCurrent(epoch)) {
-				this.documentStates.set(id, {
+				lruSet(this.documentScopes, id, scopeColumns(stored.record.scope));
+				lruSet(this.documentStates, id, {
 					record: encodeJson(stored.record),
 					version: stored.version,
 					value: parseJson<JsonObject>(encodeJson(stored.value)),
@@ -1105,21 +1420,28 @@ export class PostgresStorage implements Storage {
 	): Promise<Page<DocumentRecord, Cursor>> {
 		return this.admit(async () => {
 			const scope = scopeColumns(query.scope);
+			const sKey = scopeKey(scope);
 			const after = cursorId(cursor) ?? -1;
-			const key = query.at === "current" ? `${scope.scopeKind}:${scope.ownerId}:${query.kind ?? ""}` : undefined;
+			const kindKey = query.kind === undefined ? "" : encodeIndexedString(query.kind);
+			const key = query.at === "current" ? `${sKey}:${kindKey}` : undefined;
 			if (key !== undefined) {
-				const cached = this.documentScans.get(key);
+				const cached = lruGet(this.documentScans, key);
 				if (cached !== undefined) {
-					const records = cached.map(parseJson<DocumentRecord>).filter((record) => record.id > after);
+					const records = cached.rows.map(parseJson<DocumentRecord>).filter((record) => record.id > after);
 					return page(records.slice(0, limit + 1), limit);
 				}
 			}
 			const params: PostgresValue[] = [this.session, scope.scopeKind, scope.ownerId, after];
 			const clauses = ["session_id = $1", "scope_kind = $2", "owner_id = $3", "id > $4"];
-			if (query.kind !== undefined) clauses.push(`kind = $${params.push(encodeIndexedString(query.kind))}`);
+			let mask = 0;
+			if (query.kind !== undefined) {
+				mask |= 1;
+				clauses.push(`kind = $${params.push(kindKey)}`);
+			}
 			if (query.at === "current") {
 				clauses.push("retired_at IS NULL");
 			} else {
+				mask |= 2;
 				clauses.push(
 					`created_at <= $${params.push(query.at)}`,
 					`(retired_at IS NULL OR retired_at > $${params.length})`,
@@ -1128,14 +1450,26 @@ export class PostgresStorage implements Storage {
 			// A current scan is cached whole: it is read from its start without a page limit, and a scope's live
 			// documents are few.
 			const whole = key !== undefined && after === -1;
+			if (whole) mask |= 4;
 			const epoch = this.commitEpoch;
-			const rows = await this.records(
+			const rows = await this.recordRows(
+				`sd_${mask}`,
 				`SELECT id, record::text AS record FROM ${this.tables.documents} WHERE ${clauses.join(" AND ")}
 					ORDER BY id${whole ? "" : ` LIMIT $${params.push(limit + 1)}`}`,
 				params,
 			);
-			if (whole && this.cacheCurrent(epoch)) this.documentScans.set(key!, rows);
-			return page(rows.slice(0, limit + 1).map(parseJson<DocumentRecord>), limit);
+			if (whole && this.cacheCurrent(epoch)) {
+				this.setDocumentScan(
+					key!,
+					rows.map((row) => row.record),
+					sKey,
+				);
+				for (const row of rows) lruSet(this.documentScopes, idFromNumber<DocumentId>(row.id), scope);
+			}
+			return page(
+				rows.slice(0, limit + 1).map((row) => parseJson<DocumentRecord>(row.record)),
+				limit,
+			);
 		});
 	}
 
@@ -1202,45 +1536,82 @@ export class PostgresStorage implements Storage {
 			: this.codec.decode({ schema: this.schema, session: this.session, table, id, seq }, json);
 	}
 
-	private async entryRows(sql: string, params: PostgresValue[]) {
-		const result = await this.pool.query<EntryJsonRow>(sql, params);
+	private query<R extends object>(
+		executor: PostgresQueryable,
+		statementName: string,
+		text: string,
+		values: PostgresValue[],
+	): Promise<PostgresQueryResult<R>> {
+		if (!this.preparedStatements) return executor.query<R>(text, values);
+		const config: PostgresQueryConfig = { name: `${this.stmtPrefix}${statementName}`, text, values };
+		return (
+			executor as unknown as {
+				query(queryConfig: PostgresQueryConfig): Promise<PostgresQueryResult<R>>;
+			}
+		).query(config);
+	}
+
+	private async entryRows(statementName: string, sql: string, params: PostgresValue[]) {
+		const result = await this.query<EntryJsonRow>(this.pool, statementName, sql, params);
 		if (this.codec === undefined) {
 			for (const row of result.rows) this.assertRecord(row.record);
 			return result;
 		}
-		const rows: EntryJsonRow[] = [];
-		for (const row of result.rows) {
+		const decoded = await mapWithConcurrency(result.rows, CODEC_CONCURRENCY, async (row) => {
 			const record = await this.decodeValue("entries", Number(row.id), row.record);
 			this.assertRecord(record);
-			rows.push({ ...row, record });
-		}
-		return { ...result, rows };
+			return { ...row, record };
+		});
+		return { ...result, rows: decoded };
 	}
 
 	private assertRecord(json: string): void {
 		if (!json.trimStart().startsWith("{")) throw new Error("Stored record requires a compatible value codec");
 	}
 
-	private async records(
+	private async recordRows(
+		statementName: string,
 		sql: string,
 		params: PostgresValue[],
 		executor: PostgresQueryable = this.pool,
 		table?: PostgresValueAddress["table"],
-	) {
-		const out: string[] = [];
-		for (const row of (await executor.query<JsonRow>(sql, params)).rows) {
-			const record =
-				table === undefined || this.codec === undefined
-					? row.record
-					: await this.decodeValue(table, Number(row.id), row.record);
-			this.assertRecord(record);
-			out.push(record);
+	): Promise<{ readonly id: number; readonly record: string }[]> {
+		const rows = (await this.query<JsonRow>(executor, statementName, sql, params)).rows;
+		if (table === undefined || this.codec === undefined) {
+			const out: { readonly id: number; readonly record: string }[] = [];
+			for (const row of rows) {
+				this.assertRecord(row.record);
+				out.push({ id: Number(row.id), record: row.record });
+			}
+			return out;
 		}
-		return out;
+		return mapWithConcurrency(rows, CODEC_CONCURRENCY, async (row) => {
+			const id = Number(row.id);
+			const record = await this.decodeValue(table, id, row.record);
+			this.assertRecord(record);
+			return { id, record };
+		});
 	}
 
-	private async recordById<T>(table: string, id: Id<string>, executor?: PostgresQueryable): Promise<T | undefined> {
+	private async records(
+		statementName: string,
+		sql: string,
+		params: PostgresValue[],
+		executor: PostgresQueryable = this.pool,
+		table?: PostgresValueAddress["table"],
+	): Promise<string[]> {
+		const rows = await this.recordRows(statementName, sql, params, executor, table);
+		return rows.map((row) => row.record);
+	}
+
+	private async recordById<T>(
+		statementName: string,
+		table: string,
+		id: Id<string>,
+		executor?: PostgresQueryable,
+	): Promise<T | undefined> {
 		const [record] = await this.records(
+			statementName,
 			`SELECT id, record::text AS record FROM ${table} WHERE session_id = $1 AND id = $2`,
 			[this.session, id],
 			executor,
@@ -1249,10 +1620,10 @@ export class PostgresStorage implements Storage {
 	}
 
 	private async readConversation(id: ConversationId): Promise<ConversationRecord | undefined> {
-		const cached = this.conversations.get(id);
+		const cached = lruGet(this.conversations, id);
 		if (cached !== undefined) return cached;
-		const record = await this.recordById<ConversationRecord>(this.tables.conversations, id);
-		if (record !== undefined) this.conversations.set(id, record);
+		const record = await this.recordById<ConversationRecord>("cv_id", this.tables.conversations, id);
+		if (record !== undefined) lruSet(this.conversations, id, record);
 		return record;
 	}
 
@@ -1266,69 +1637,64 @@ export class PostgresStorage implements Storage {
 		preparing = false,
 	): Promise<StoredDocument | undefined> {
 		const upper = at === "current" ? Number.MAX_SAFE_INTEGER : at;
-		let row: { readonly record: string | null; readonly revisions: string | null } | undefined;
+		let rows: DocumentRevisionRow[];
 		try {
-			row = (await this.queryDocumentRevisions(id, upper)).rows[0];
+			rows = (await this.queryDocumentRevisions(id, upper)).rows;
 		} catch (error) {
 			if (preparing) throw new PostgresUnavailable(error);
 			throw error;
 		}
-		if (row?.record === null || row?.record === undefined) return undefined;
-		const record = parseJson<DocumentRecord>(row.record);
+		const first = rows[0];
+		if (first === undefined) return undefined;
+		const record = parseJson<DocumentRecord>(first.record);
 		if (at !== "current" && isCurrentOnly(record)) {
 			throw new StorageRequestError(`Document ${id} does not retain historical content`);
 		}
 		if (!isAliveAt(record, at)) return undefined;
-		const revisions =
-			row.revisions === null
-				? []
-				: parseJson<
-						readonly {
-							readonly seq: number;
-							readonly kind: DocumentContent["kind"];
-							readonly version: number;
-							readonly content: JsonValue;
-						}[]
-					>(row.revisions);
-		const base = revisions[0];
-		if (base === undefined || base.kind !== "base") throw new Error(`Document ${id} is missing a required base`);
-		if (this.codec === undefined && typeof base.content === "string") {
-			throw new Error("Stored document requires a compatible value codec");
+		if (first.seq === null || first.kind !== "base" || first.version === null || first.content === null) {
+			throw new Error(`Document ${id} is missing a required base`);
 		}
-		let value =
-			this.codec === undefined
-				? (base.content as JsonObject)
-				: parseJson<JsonObject>(
-						await this.decodeValue("document_revisions", id, encodeJson(base.content), base.seq),
-					);
-		const tail = revisions.slice(1);
-		for (const revision of tail) {
-			if (revision.kind !== "delta" || revision.version !== base.version) {
+		for (let i = 0; i < rows.length; i++) {
+			const revision = rows[i]!;
+			if (i > 0 && (revision.kind !== "delta" || revision.version !== first.version)) {
 				throw new Error(`Document ${id} crosses a stored version boundary without a base`);
 			}
-			if (this.codec === undefined && typeof revision.content === "string") {
+			if (revision.seq === null || revision.content === null) {
+				throw new Error(`Document ${id} is missing revision content`);
+			}
+			if (this.codec === undefined && revision.content.trimStart().startsWith('"')) {
 				throw new Error("Stored document requires a compatible value codec");
 			}
-			const ops =
-				this.codec === undefined
-					? (revision.content as unknown as readonly Op[])
-					: parseJson<readonly Op[]>(
-							await this.decodeValue("document_revisions", id, encodeJson(revision.content), revision.seq),
-						);
-			value = apply(value, ops) as JsonObject;
 		}
-		return { record, version: base.version, value, deltasSinceBase: tail.length };
+		const decoded =
+			this.codec === undefined
+				? rows.map((revision) => revision.content!)
+				: await mapWithConcurrency(rows, CODEC_CONCURRENCY, (revision) =>
+						this.decodeValue("document_revisions", id, revision.content!, Number(revision.seq)),
+					);
+		let value = parseJson<JsonObject>(decoded[0]!);
+		for (let i = 1; i < decoded.length; i++) {
+			value = apply(value, parseJson<readonly Op[]>(decoded[i]!)) as JsonObject;
+		}
+		return { record, version: first.version, value, deltasSinceBase: decoded.length - 1 };
 	}
 
 	/** The document's record and the revisions from its newest base at or before `upper` through `upper`. */
 	private queryDocumentRevisions(id: DocumentId, upper: number) {
-		return this.pool.query<{ readonly record: string | null; readonly revisions: string | null }>(
-			`SELECT (SELECT x.record::text FROM ${this.tables.documents} x WHERE x.session_id = $1 AND x.id = $2) AS record,
-					(SELECT json_agg(json_build_object('seq', r.seq, 'kind', r.kind, 'version', r.version, 'content', r.content)
-						ORDER BY r.seq)::text
-					 FROM ${this.tables.revisions} r WHERE r.session_id = $1 AND r.document_id = $2 AND r.seq <= $3
-						AND r.seq >= (SELECT b.seq FROM ${this.tables.revisions} b WHERE b.session_id = $1 AND b.document_id = $2
-							AND b.kind = 'base' AND b.seq <= $3 ORDER BY b.seq DESC LIMIT 1)) AS revisions`,
+		return this.query<DocumentRevisionRow>(
+			this.pool,
+			"doc_revs",
+			`SELECT d.record::text AS record, r.seq, r.kind, r.version, r.content::text AS content
+				FROM ${this.tables.documents} d
+				LEFT JOIN LATERAL (
+					SELECT b.seq AS base_seq FROM ${this.tables.revisions} b
+					WHERE b.session_id = d.session_id AND b.document_id = d.id AND b.kind = 'base' AND b.seq <= $3
+					ORDER BY b.seq DESC LIMIT 1
+				) base ON TRUE
+				LEFT JOIN ${this.tables.revisions} r
+					ON r.session_id = d.session_id AND r.document_id = d.id AND r.seq >= base.base_seq AND r.seq <= $3
+				WHERE d.session_id = $1 AND d.id = $2
+				ORDER BY r.seq ASC`,
 			[this.session, id, upper],
 		);
 	}
@@ -1417,6 +1783,14 @@ export class PostgresStorage implements Storage {
 		seq: Seq,
 	): Promise<DocumentWrites> {
 		const writes: DocumentWrites = { claims: [], rows: [], applied: new Map() };
+		const staged: {
+			readonly id: DocumentId;
+			readonly action: DocumentAction;
+			readonly content: DocumentContent | undefined;
+			readonly created: DocumentRecord | undefined;
+			readonly parts: ReturnType<typeof addressParts> | undefined;
+			readonly contentJson: string | undefined;
+		}[] = [];
 		for (const [id, action] of actions) {
 			if (action.copy !== undefined && actions.has(action.copy.id)) {
 				throw new StorageRejected(`Document copy ${id} source is changed in the copy batch`);
@@ -1450,6 +1824,26 @@ export class PostgresStorage implements Storage {
 				parts = addressParts(created);
 				writes.claims.push(id);
 			}
+			staged.push({
+				id,
+				action,
+				content,
+				created,
+				parts,
+				contentJson:
+					content === undefined ? undefined : encodeJson(content.kind === "base" ? content.value : content.ops),
+			});
+		}
+		const encodedContents =
+			this.codec === undefined
+				? staged.map((item) => item.contentJson ?? null)
+				: await mapWithConcurrency(staged, CODEC_CONCURRENCY, (item) =>
+						item.contentJson === undefined
+							? Promise.resolve(null)
+							: this.encodeValue("document_revisions", item.id, item.contentJson, seq),
+					);
+		for (let i = 0; i < staged.length; i++) {
+			const { id, action, content, created, parts } = staged[i]!;
 			writes.rows.push({
 				id,
 				is_create: created !== undefined,
@@ -1462,15 +1856,7 @@ export class PostgresStorage implements Storage {
 				record: created === undefined ? null : encodeJson(created),
 				content_kind: content?.kind ?? null,
 				version: content?.version ?? null,
-				content:
-					content === undefined
-						? null
-						: await this.encodeValue(
-								"document_revisions",
-								id,
-								encodeJson(content.kind === "base" ? content.value : content.ops),
-								seq,
-							),
+				content: encodedContents[i]!,
 			});
 			writes.applied.set(id, { created, retired: action.retire, content });
 		}
