@@ -161,14 +161,15 @@ export interface CodemodeSandboxOptions extends CodemodeSandboxBaseOptions {
 	 */
 	onWorkerStarted?(exited: Promise<void>): void;
 	/**
-	 * Maximum number of idle worker threads kept in the pool for reuse across executions. Defaults to
-	 * `Math.min(os.availableParallelism(), 4)`. Set to `0` to spawn a fresh worker per execution.
-	 * Pooling is bypassed when `workerUrl`, `acquireWorker`, or `onWorkerStarted` is set.
+	 * Maximum idle worker threads to keep for later executions on this sandbox. Default: 0 (a fresh
+	 * worker per execution). A positive limit opts into reuse and, for non-deterministic runs,
+	 * restoring fresh VMs from a per-worker snapshot. Custom `workerUrl`, `acquireWorker`, or
+	 * `onWorkerStarted` always selects single-run workers.
 	 */
 	maxIdleWorkers?: number;
 	/**
-	 * How long an idle pooled worker waits before being terminated, in milliseconds. Default: 60000.
-	 * The timer is unref'd so idle workers do not keep Node or Bun alive.
+	 * Idle retention in whole milliseconds, up to 2147483647. Default: 60000. Zero disables pooling;
+	 * `Infinity` keeps idle workers until `close()`. Idle workers do not keep Node or Bun alive.
 	 */
 	idleWorkerTimeoutMs?: number;
 }

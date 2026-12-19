@@ -70,14 +70,23 @@ describe("CodemodeSandbox worker pool", () => {
 		expect(terminated.size).toBe(seen.size);
 	});
 
-	it("disables pooling when maxIdleWorkers is 0", async () => {
+	it.each([undefined, 0])("does not retain workers with maxIdleWorkers=%s", async (maxIdleWorkers) => {
 		const { seen, terminated } = trackWorkers();
-		const sandbox = createSandbox({ tools: [echo], maxIdleWorkers: 0 });
+		const sandbox = createSandbox({ tools: [echo], maxIdleWorkers });
 
 		expect(await sandbox.execute("return await tools.echo(1)")).toMatchObject({ ok: true, value: 1 });
 		expect(await sandbox.execute("return await tools.echo(2)")).toMatchObject({ ok: true, value: 2 });
 		expect(seen.size).toBe(2);
 		expect(terminated.size).toBe(2);
+	});
+
+	it("uses the single-run protocol when idle retention is disabled", async () => {
+		const { seen, terminated } = trackWorkers();
+		const sandbox = createSandbox({ maxIdleWorkers: 2, idleWorkerTimeoutMs: 0 });
+		expect(await sandbox.execute("return 1")).toMatchObject({ ok: true, value: 1 });
+		// A single-run worker receives the script at construction, not in a run message.
+		expect(seen.size).toBe(0);
+		expect(terminated.size).toBe(1);
 	});
 
 	it("evicts idle workers after idleWorkerTimeoutMs and spawns fresh ones on demand", async () => {
@@ -100,6 +109,9 @@ describe("CodemodeSandbox worker pool", () => {
 		expect(() => createSandbox({ maxIdleWorkers: 1.5 })).toThrow(RangeError);
 		expect(() => createSandbox({ idleWorkerTimeoutMs: -1 })).toThrow(RangeError);
 		expect(() => createSandbox({ idleWorkerTimeoutMs: Number.NaN })).toThrow(RangeError);
+		expect(() => createSandbox({ idleWorkerTimeoutMs: 2_147_483_648 })).toThrow(RangeError);
+		expect(() => createSandbox({ idleWorkerTimeoutMs: 2_147_483_647 })).not.toThrow();
+		expect(() => createSandbox({ idleWorkerTimeoutMs: Infinity })).not.toThrow();
 	});
 
 	it("isolates globals, prototypes, and store() across reused workers", async () => {

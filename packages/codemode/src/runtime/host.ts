@@ -1,11 +1,10 @@
-import { availableParallelism } from "node:os";
 import { Worker } from "node:worker_threads";
 import type { CodemodeErrorKind, CodemodeSandboxOptions } from "../types.ts";
 import { type CodemodeWasmModule, loadQuickJSWasm } from "../wasm.ts";
 import { CodemodeSandboxBase, errorMessage, type VmChannel, type VmEvents, type VmLauncher } from "./execution.ts";
 import { isOutOfMemoryError, isPooledWorkerToHostMessage, type PooledWorkerData, type WorkerData } from "./protocol.ts";
 
-const DEFAULT_MAX_IDLE_WORKERS = Math.min(availableParallelism(), 4);
+const MAX_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_IDLE_WORKER_TIMEOUT_MS = 60_000;
 /** Grace window for a worker to dispose its VM and report `idle` after a clean `done`. */
 const IDLE_RETURN_TIMEOUT_MS = 250;
@@ -30,8 +29,7 @@ function terminateWorker(worker: Worker, interrupt: Int32Array): void {
 }
 
 /**
- * Single-worker-per-execution launcher used when `workerUrl`, `acquireWorker`, `onWorkerStarted`,
- * or `maxIdleWorkers: 0` is configured.
+ * The default launcher. Custom worker entry points and lifecycle hooks always use this protocol.
  */
 function directWorkerLauncher(options: CodemodeSandboxOptions): VmLauncher {
 	return async (data, events) => {
@@ -250,8 +248,7 @@ class WorkerPool {
 			!this.closed &&
 			!active.poisoned &&
 			(outcome === "ok" || outcome === "script") &&
-			this.idle.length < this.maxIdleWorkers &&
-			this.idleWorkerTimeoutMs > 0;
+			this.idle.length < this.maxIdleWorkers;
 		if (!canRecycle) {
 			this.terminate(entry);
 			return Promise.resolve();
@@ -309,16 +306,21 @@ class WorkerPool {
 }
 
 function createLauncher(options: CodemodeSandboxOptions): { launch: VmLauncher; pool: WorkerPool | undefined } {
-	const maxIdleWorkers = options.maxIdleWorkers ?? DEFAULT_MAX_IDLE_WORKERS;
-	if (!Number.isInteger(maxIdleWorkers) || maxIdleWorkers < 0) {
+	const maxIdleWorkers = options.maxIdleWorkers ?? 0;
+	if (!Number.isSafeInteger(maxIdleWorkers) || maxIdleWorkers < 0) {
 		throw new RangeError("maxIdleWorkers must be a non-negative integer");
 	}
 	const idleWorkerTimeoutMs = options.idleWorkerTimeoutMs ?? DEFAULT_IDLE_WORKER_TIMEOUT_MS;
-	if (Number.isNaN(idleWorkerTimeoutMs) || idleWorkerTimeoutMs < 0) {
-		throw new RangeError("idleWorkerTimeoutMs must be a non-negative number");
+	// Node clamps an overflowing timeout to 1 ms, evicting almost immediately.
+	if (
+		idleWorkerTimeoutMs !== Infinity &&
+		(!Number.isInteger(idleWorkerTimeoutMs) || idleWorkerTimeoutMs < 0 || idleWorkerTimeoutMs > MAX_TIMEOUT_MS)
+	) {
+		throw new RangeError(`idleWorkerTimeoutMs must be an integer from 0 to ${MAX_TIMEOUT_MS} or Infinity`);
 	}
 	const bypassPool =
 		maxIdleWorkers === 0 ||
+		idleWorkerTimeoutMs === 0 ||
 		options.workerUrl !== undefined ||
 		options.acquireWorker !== undefined ||
 		options.onWorkerStarted !== undefined;
@@ -332,8 +334,8 @@ function createLauncher(options: CodemodeSandboxOptions): { launch: VmLauncher; 
 /**
  * Runs JavaScript in a QuickJS VM (a separate wasm instance) inside a worker thread. The worker
  * keeps script execution off the host thread: QuickJS runs synchronously, so a spinning script on
- * the host thread would block its event loop. By default, clean executions reuse idle worker
- * threads and restore fresh VMs from a cached post-`lockdown()` snapshot. Requires
+ * the host thread would block its event loop. A positive `maxIdleWorkers` opts a long-lived
+ * sandbox into worker reuse; each execution still creates a fresh VM. Requires
  * `node:worker_threads` (Node or Bun); see `InlineCodemodeSandbox` and `RemoteCodemodeSandbox` in
  * `@earendil-works/pi-codemode/portable` for other runtimes.
  */
