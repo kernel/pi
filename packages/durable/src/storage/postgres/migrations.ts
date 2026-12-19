@@ -1,3 +1,4 @@
+import { COMMIT_FUNCTION_MARKER, COMMIT_FUNCTIONS } from "./commit-functions.ts";
 import { inTransaction, type PostgresPool, type PostgresQueryable } from "./database.ts";
 
 export type PostgresMigration = {
@@ -323,10 +324,21 @@ export const DEFAULT_POSTGRES_SCHEMA = "pi_durable";
 export const quoteIdentifier = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
 type SchemaRow = { readonly version: number };
+type SchemaFastCheckRow = SchemaRow & { readonly has_opt: boolean };
+
+const hasOptimizedCommitFunctionsSql = `(
+	SELECT count(*) = 3 FROM pg_catalog.pg_proc p
+	WHERE p.oid IN (
+		to_regprocedure(format('%I.commit_batch_locked(text,bigint,json)', $1::text)),
+		to_regprocedure(format('%I.commit_batch(text,text,bigint,bigint,json)', $1::text)),
+		to_regprocedure(format('%I.commit_batches(text,text,bigint,bigint,json)', $1::text))
+	) AND strpos(p.prosrc, $2) > 0
+)`;
 
 /**
- * Create the schema if needed and apply all pending migrations in one transaction. Concurrent callers on the
- * same schema serialize on a transaction-scoped advisory lock.
+ * Create the schema if needed and apply all pending migrations in one transaction. When the schema is already at
+ * the current version, returns after a single lock-free read. Concurrent callers that need to migrate serialize
+ * on a transaction-scoped advisory lock.
  */
 export async function applyPostgresMigrations(
 	pool: PostgresPool,
@@ -339,7 +351,22 @@ export async function applyPostgresMigrations(
 		}
 	}
 	const quoted = quoteIdentifier(schema);
+	if (migrations === POSTGRES_MIGRATIONS && (await isSchemaCurrent(pool, schema, quoted))) return;
 	await inTransaction(pool, "BEGIN", (client) => migrate(client, schema, quoted, migrations));
+}
+
+async function isSchemaCurrent(pool: PostgresPool, schema: string, quoted: string): Promise<boolean> {
+	try {
+		const { rows } = await pool.query<SchemaFastCheckRow>(
+			`SELECT version, ${hasOptimizedCommitFunctionsSql} AS has_opt FROM ${quoted}.durable_schema WHERE singleton = 1`,
+			[schema, COMMIT_FUNCTION_MARKER],
+		);
+		return rows[0]?.version === CURRENT_POSTGRES_SCHEMA_VERSION && rows[0].has_opt;
+	} catch (error) {
+		const code = (error as { readonly code?: unknown }).code;
+		if (code === "42P01" || code === "3F000") return false;
+		throw error;
+	}
 }
 
 async function migrate(
@@ -370,5 +397,16 @@ async function migrate(
 		if (migration.version <= row.version) continue;
 		for (const statement of migration.statements) await client.query(statement.replaceAll("{schema}", quoted));
 		await client.query(`UPDATE ${quoted}.durable_schema SET version = $1 WHERE singleton = 1`, [migration.version]);
+	}
+	if (migrations === POSTGRES_MIGRATIONS) {
+		const check = (
+			await client.query<{ readonly has_opt: boolean }>(`SELECT (${hasOptimizedCommitFunctionsSql}) AS has_opt`, [
+				schema,
+				COMMIT_FUNCTION_MARKER,
+			])
+		).rows[0];
+		if (!check?.has_opt) {
+			for (const statement of COMMIT_FUNCTIONS) await client.query(statement.replaceAll("{schema}", quoted));
+		}
 	}
 }
