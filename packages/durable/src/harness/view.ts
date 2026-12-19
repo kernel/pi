@@ -31,7 +31,7 @@ import { InboxDoc } from "./inbox.ts";
 import { LiveDoc } from "./live.ts";
 import { ProviderDoc } from "./provider.ts";
 import { UsageDoc } from "./usage.ts";
-import { closedError } from "./util.ts";
+import { closedError, readTogether } from "./util.ts";
 
 /** Structural view of one conversation: a window over its transcript and its built-in documents (spec §9.3). */
 export type ConversationView = {
@@ -308,7 +308,7 @@ export class ConversationViews {
 
 	/** Hydrate a mount of `conversation` on the line: its documents, read through the line in parallel. */
 	async #build(conversation: ConversationRecord, context: Context): Promise<Mount> {
-		const loadedDocs = await Promise.all(
+		const loadedDocs = await readTogether(
 			MOUNTED.map((token) => this.#session.conversationDocumentOnLine(token, conversation.id, context)),
 		);
 		const docs: Record<string, JsonObject> = {};

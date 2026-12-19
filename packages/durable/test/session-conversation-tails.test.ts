@@ -69,7 +69,7 @@ describe("conversation tails", () => {
 		const tails = new ConversationTails();
 		for (let id = 1; id <= 5000; id++) tails.apply([entry(2 * id, id), entry(2 * id + 1, id, 2 * id)]);
 		expect(tails.size).toBe(4096);
-		expect(tails.markers).toBe(2048);
+		expect(tails.markers).toBe(256);
 	});
 
 	it("freezes the markers it keeps", () => {

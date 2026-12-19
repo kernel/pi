@@ -42,8 +42,8 @@ type StoredEntry = { readonly entry: EntryRecord; readonly commitSeq: Seq };
  * Storage, so it applies each batch as it is published and never goes stale: `commit()`'s batches when the Session publishes
  * them (`published()`), not at their durability receipts. A read
  * result is kept only when no commit published since the read started wrote its record, as the read may not observe
- * that commit; versions are kept only for records with a read in flight. Cached values are frozen and shared. Entries,
- * scans, and documents pass through: the Session keeps documents and the newest entry per conversation itself, and
+ * that commit; versions are kept only for records with a read in flight. Cached values are frozen and shared. Scans warm the point caches; entries
+ * and documents pass through: the Session keeps documents and the newest entry per conversation itself, and
  * context ranges hold the entries a run reads.
  *
  * Not for a read-only Session: another process writes its Storage.
@@ -61,8 +61,8 @@ export class CachedStorage implements Storage {
 	/** Per task that waits, or left its wait and has not changed since: what it waited on, and whether it left. */
 	readonly #waits = new Map<TaskId, { readonly on: readonly TaskId[]; left: boolean }>();
 	// Ended task records carry inputs and outcomes, such as a tool call's arguments, so fewer are kept.
-	readonly #tasks = new Lru<TaskId, AnyTaskRecord>(2048);
-	readonly #submissions = new Lru<SubmissionId, SubmissionRecord>(2048);
+	readonly #tasks = new Lru<TaskId, AnyTaskRecord>(256);
+	readonly #submissions = new Lru<SubmissionId, SubmissionRecord>(256);
 	/** Per record with a read in flight: the reads, and how many published commits wrote it since the first began. */
 	readonly #reads = new Map<Id<string>, { count: number; version: number }>();
 	/** Per-table write counters so overlapping scans never overwrite fresher published records. */

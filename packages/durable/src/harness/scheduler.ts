@@ -63,7 +63,7 @@ import type {
 	TaskInspection,
 	Wake,
 } from "./types.ts";
-import { closedError, conversationEntries, optionalExtension, scanAll, Waiters } from "./util.ts";
+import { closedError, conversationEntries, optionalExtension, readTogether, scanAll, Waiters } from "./util.ts";
 
 type AnyTaskRecord = TaskRecord<JsonValue, JsonValue, JsonValue>;
 /** A record that can still run code: pending, running, waiting, or sleeping. */
@@ -77,6 +77,7 @@ type ErasedRuntime = TaskRuntime<JsonValue, Checkpoint, JsonValue, object>;
 type ErasedRunningTask = RunningTask<JsonValue, Checkpoint, JsonValue>;
 
 const SCAN_PAGE_SIZE = 256;
+const OWNER_READ_CONCURRENCY = 8;
 const NO_KEYS: readonly string[] = [];
 const LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"] as const;
 
@@ -499,7 +500,7 @@ export class TaskScheduler {
 		await this.#session.commitWith(async (tx) => {
 			await this.#published();
 			// Every table read before the first write.
-			const scans = await Promise.all(
+			const scans = await readTogether(
 				LIVE_STATUSES.map((status) => scanAll((cursor) => tx.scanTasks({ status }, SCAN_PAGE_SIZE, cursor))),
 			);
 			for (const records of scans) {
@@ -1285,12 +1286,10 @@ export class TaskScheduler {
 	 */
 	async #loadScopes(queued: boolean): Promise<ConversationId[]> {
 		const reads: ChainReads = { tasks: new Map(), conversations: new Map() };
-		const unloaded = [...this.#unloaded];
-		if (unloaded.length > 0) {
-			await Promise.all(
-				unloaded.map((id) =>
-					this.#unloaded.has(id) ? this.#loadChain({ kind: "task", task: id }, undefined, reads) : undefined,
-				),
+		if (this.#unloaded.size > 0) {
+			await this.#loadChains(
+				[...this.#unloaded].map((task) => ({ kind: "task", task })),
+				reads,
 			);
 		}
 		if (!queued) return [];
@@ -1300,12 +1299,18 @@ export class TaskScheduler {
 		);
 		const inputs = submissions.filter((submission) => submission.type === "input");
 		const conversations = [...new Set(inputs.map((submission) => submission.conversationId))];
-		if (conversations.length > 0) {
-			await Promise.all(
-				conversations.map((id) => this.#loadChain({ kind: "conversation", conversation: id }, undefined, reads)),
-			);
-		}
+		await this.#loadChains(
+			conversations.map((conversation) => ({ kind: "conversation", conversation })),
+			reads,
+		);
 		return conversations;
+	}
+
+	async #loadChains(starts: readonly Up[], reads: ChainReads): Promise<void> {
+		for (let i = 0; i < starts.length; i += OWNER_READ_CONCURRENCY) {
+			const page = starts.slice(i, i + OWNER_READ_CONCURRENCY);
+			await readTogether(page.map((start) => this.#loadChain(start, undefined, reads)));
+		}
 	}
 
 	/**

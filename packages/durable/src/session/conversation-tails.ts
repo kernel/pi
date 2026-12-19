@@ -8,7 +8,7 @@ export type HeadMarker = EntryRecord & { readonly head: EntryId };
 const LATEST_CAPACITY = 4096;
 
 /** Conversations whose newest head marker is kept: whole entries (a compaction summary is one), so fewer. */
-const MARKER_CAPACITY = 2048;
+const MARKER_CAPACITY = 256;
 
 /**
  * The newest entry ID and newest head marker per conversation, for the Session that owns its Storage: every entry is

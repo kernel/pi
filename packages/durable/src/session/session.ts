@@ -1128,7 +1128,7 @@ export class SessionImpl implements Session {
 		}
 		let writes: readonly StorageWrite[];
 		try {
-			writes = await tx.settleSuccess(withinMs !== undefined);
+			writes = await tx.settleSuccess();
 		} catch (error) {
 			// Settlement aborted every change already.
 			this.#sweepDocuments();

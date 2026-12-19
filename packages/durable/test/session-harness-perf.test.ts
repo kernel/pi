@@ -1,7 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
-import { obj } from "@earendil-works/pi-schema";
 import { describe, expect, it, vi } from "vitest";
 import { idFromNumber } from "../src/ids.ts";
 import {
@@ -11,7 +9,6 @@ import {
 	defineDoc,
 	defineDocFamily,
 	defineTask,
-	defineTool,
 	type EntryId,
 	type EntryRecord,
 	Harness,
@@ -23,7 +20,6 @@ import { Writer } from "../src/session/writer.ts";
 import { commitWrites } from "../src/testing/commit-writes.ts";
 import { createReadTool } from "../src/tools/read.ts";
 import type {
-	CommitResult,
 	ConversationId,
 	DocumentAddress,
 	DocumentPoint,
@@ -33,9 +29,8 @@ import type {
 	TaskId,
 	TaskRecord,
 } from "../src/types.ts";
-import { chatSetup, openChat } from "./chat-support.ts";
-import { addTool } from "./harness-support.ts";
-import { context, createConversation } from "./session-support.ts";
+import { chatSetup } from "./chat-support.ts";
+import { ControlledStorage, context, createConversation } from "./session-support.ts";
 import { deferred } from "./task-support.ts";
 
 const NoteDoc = defineDoc<{ n: number }>({
@@ -195,7 +190,7 @@ describe("session and harness perf optimizations", () => {
 		await session.close(context);
 	});
 
-	it("warms CachedStorage from scans without overwriting fresher published writes and caches submission misses", async () => {
+	it("warms CachedStorage from scans without overwriting fresher published writes", async () => {
 		const backend = new CountingStorage();
 		const convId = idFromNumber<ConversationId>(1);
 		const taskId = idFromNumber<TaskId<JsonValue>>(2);
@@ -297,30 +292,44 @@ describe("session and harness perf optimizations", () => {
 		expect(calls[0]).toHaveLength(3);
 	});
 
-	it("skips validateValue on holdable deferred commits and validates full value in storeHeld", async () => {
-		const storage = new MemoryStorage();
-		const validateValue = vi.fn((value: unknown) => {
-			if (JSON.stringify(value).includes("REJECT")) throw new Error("rejected");
+	it("rejects invalid deferred progress before adoption and keeps the previous hold usable", async () => {
+		const storage = new ControlledStorage();
+		const session = createSession(storage, {
+			persistWithinMs: Infinity,
+			validateValue(value) {
+				if (typeof value === "object" && value !== null && "n" in value && value.n === 5) {
+					throw new Error("document too large");
+				}
+			},
 		});
-		const session = createSession(storage, { validateValue, persistWithinMs: Infinity });
-		const convId = await session.commit(
+		const id = await session.commit(
 			async (tx) => (await tx.createConversation({ ownership: { kind: "ownerless" } })).id,
 			context,
 		);
 		await session.commit(async (tx) => {
-			await tx.doc(NoteDoc, convId);
+			await tx.doc(NoteDoc, id);
 		}, context);
-		validateValue.mockClear();
-		await session.commit(
-			async (tx) => {
-				(await tx.doc(NoteDoc, convId)).n = 5;
-			},
-			context,
-			{ persistence: { kind: "deferred" } },
-		);
-		expect(validateValue).not.toHaveBeenCalled();
+		const advance = vi.fn();
+		const observer = await session.observeDoc(NoteDoc, id, { advance, end: () => {} }, context);
+		const update = (n: number) =>
+			session.commit(
+				async (tx) => {
+					(await tx.doc(NoteDoc, id)).n = n;
+				},
+				context,
+				{ persistence: { kind: "deferred" } },
+			);
+		await update(4);
+		await expect(update(5)).rejects.toThrow("document too large");
+		expect(await session.snapshot(NoteDoc, id, context)).toEqual({ n: 4 });
+		expect(advance).toHaveBeenCalledTimes(1);
+		await update(6);
+		expect(advance).toHaveBeenCalledTimes(2);
+		observer?.detach();
 		await session.close(context);
-		expect(validateValue).toHaveBeenCalled();
+		const reopened = createSession(storage.reopen());
+		expect(await reopened.snapshot(NoteDoc, id, context)).toEqual({ n: 6 });
+		await reopened.close(context);
 	});
 
 	it("runs TaskScheduler.open() scans in parallel", async () => {
@@ -340,56 +349,6 @@ describe("session and harness perf optimizations", () => {
 		};
 		const harness = await Harness.open(storage, { models: chatSetup().models, registry: createRegistry() }, context);
 		expect(maxInFlight).toBe(5);
-		await harness.close(context);
-	});
-
-	it("folds MADE_NESTED_CALLS memo into startNestedCall's commit", async () => {
-		const setup = chatSetup();
-		addTool(
-			setup.registry,
-			defineTool({
-				name: "leaf",
-				description: "leaf",
-				parameters: obj({}),
-				execute: async () => ({ output: [{ type: "text", text: "ok" }] }),
-			}),
-		);
-		addTool(
-			setup.registry,
-			defineTool({
-				name: "caller",
-				description: "caller",
-				parameters: obj({}),
-				execute: async (_args, api, callContext) => {
-					await api.executeTool("leaf", {}, callContext, { progress: false });
-					return { output: [{ type: "text", text: "done" }] };
-				},
-			}),
-		);
-		setup.faux.setResponses([
-			fauxAssistantMessage([fauxToolCall("caller", {}, { id: "c1" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage([fauxText("done")]),
-		]);
-		const storage = new MemoryStorage();
-		const memoOnlyCommits: (readonly StorageWrite[])[] = [];
-		const origCommit = storage.commit.bind(storage);
-		storage.commit = (batches, receive, ctx): Promise<CommitResult> => {
-			for (const batch of batches) {
-				if (
-					batch.length === 1 &&
-					batch[0]!.type === "task" &&
-					batch[0]!.value.memos !== undefined &&
-					Object.hasOwn(batch[0]!.value.memos, "pi.tool.madeNestedCalls")
-				) {
-					memoOnlyCommits.push(batch);
-				}
-			}
-			return origCommit(batches, receive, ctx);
-		};
-		const { harness, root } = await openChat(storage, setup);
-		await (await root.submit({ type: "input", content: "go" }, context)).wait(context);
-		await harness.waitForIdle(context);
-		expect(memoOnlyCommits).toHaveLength(0);
 		await harness.close(context);
 	});
 

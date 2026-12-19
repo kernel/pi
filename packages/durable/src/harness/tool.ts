@@ -17,7 +17,6 @@ import { defineDocFamily } from "../documents.ts";
 import { AssistantEntry, ToolResultEntry } from "../entries.ts";
 import type { ExecutionEnv } from "../env/index.ts";
 import { errorMessage } from "../errors.ts";
-import type { Transaction } from "../session/transaction.ts";
 import { defineTask } from "../tasks.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, utf8ByteLength } from "../truncate.ts";
 import type {
@@ -112,8 +111,8 @@ export type ToolTaskCheckpoint =
 export type ToolTaskResult = { kind: "model"; entryId: EntryId; control?: ToolControl } | { kind: "nested" };
 
 /**
- * Memo of a tool task that made a nested call, in any attempt, written in the commit that creates the first nested call:
- * only then can `pi.live` hold slots below it, which settling removes.
+ * Memo of a tool task that made a nested call, in any attempt, committed before the first admission of each attempt:
+ * only then can `pi.live` hold slots below it, which settling removes. A crash between the two only costs a scan.
  */
 const MADE_NESTED_CALLS = "pi.tool.madeNestedCalls";
 
@@ -652,6 +651,8 @@ async function startAttempt(
 	const resumes = tool.replay === "safe";
 	/** Default keys: the order of this attempt's calls, so a rerun that calls in the same order reattaches. */
 	let sequence = 0;
+	/** This attempt's commit of the `MADE_NESTED_CALLS` memo. */
+	let madeNestedMemo: Promise<unknown> | undefined;
 	const assertLive = (): void => {
 		if (attempt.ended) throw new Error(`Tool call ${call.id} has settled`);
 	};
@@ -771,14 +772,21 @@ async function startAttempt(
 			assertLive();
 			const key = options.key ?? defaultKey();
 			if (options.key !== undefined) checkKey(options.key);
-			// Registered now, so the attempt's end waits for it; MADE_NESTED_CALLS is written atomically inside startNestedCall.
-			const admission = startNestedCall(
-				runtime,
-				call.id,
-				name,
-				toolArgs,
-				{ key, progress: options.progress, abandonOnRestart: !resumes },
-				callContext,
+			// The memo first, once per attempt; a failed one is tried again by the next call.
+			madeNestedMemo ??= runtime.memo(MADE_NESTED_CALLS, true, callContext).catch((error: unknown) => {
+				madeNestedMemo = undefined;
+				throw error;
+			});
+			// Registered now, so the attempt's end waits for it.
+			const admission = madeNestedMemo.then(() =>
+				startNestedCall(
+					runtime,
+					call.id,
+					name,
+					toolArgs,
+					{ key, progress: options.progress, abandonOnRestart: !resumes },
+					callContext,
+				),
 			);
 			admissions.push(admission);
 			const id = await admission;
@@ -1261,7 +1269,7 @@ async function startNestedCall(
 	};
 	let id: TaskId<ToolTaskResult> | undefined;
 	let replayed = false;
-	await runtime.commit(async (tx, current) => {
+	await runtime.commit(async (tx) => {
 		// Opened, or created empty for a key not made yet.
 		const state = await tx.doc(NestedCallDoc, runtime.taskId, key, null);
 		const existing = state.taskId;
@@ -1289,14 +1297,6 @@ async function startNestedCall(
 			ownership: { kind: "task", taskId: runtime.taskId },
 			abandonOnRestart: options.abandonOnRestart,
 		});
-		const memos = current.memos;
-		if (memos === undefined || !Object.hasOwn(memos, MADE_NESTED_CALLS) || memos[MADE_NESTED_CALLS] !== true) {
-			// Built-in task runtime always provides the Session's concrete Transaction.
-			(tx as Transaction).setTask({
-				...current,
-				memos: { ...memos, [MADE_NESTED_CALLS]: true },
-			} as unknown as TaskRecord<JsonValue, JsonValue, JsonValue>);
-		}
 		state.kind = "nested";
 		state.taskId = created;
 		const live = await tx.doc(LiveDoc, runtime.conversationId);

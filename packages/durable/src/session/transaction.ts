@@ -817,10 +817,9 @@ export class Transaction implements Tx {
 
 	/**
 	 * Seal after callback success, prepare every open change, and assemble the atomic batch.
-	 * Any failure aborts every change before Storage admission. When `skipValidation` is true and the commit is
-	 * holdable in memory, value admission is deferred until `storeHeld()` writes it to Storage.
+	 * Any failure aborts every change before Storage admission.
 	 */
-	async settleSuccess(skipValidation = false): Promise<readonly StorageWrite[]> {
+	async settleSuccess(): Promise<readonly StorageWrite[]> {
 		this.#sealed = true;
 		if (this.#pendingOperations.size > 0) {
 			this.#abortChanges();
@@ -834,7 +833,7 @@ export class Transaction implements Tx {
 				if (document.change !== undefined) document.prepared = document.change.prepare();
 			}
 			const writes = await this.#assemble();
-			if (this.#host.validateValue !== undefined && !(skipValidation && this.holdable() !== undefined)) {
+			if (this.#host.validateValue !== undefined) {
 				for (const write of writes) {
 					if ("value" in write) this.#host.validateValue(write.value);
 					else if ("content" in write) {
@@ -1378,7 +1377,6 @@ export function storeHeld(
 	version: number,
 	validateValue?: (value: unknown) => void,
 ): { readonly content: DocumentContent; readonly ops: readonly Op[] } {
-	if (validateValue !== undefined) validateValue(value);
 	hold.pending.push(ops);
 	const taken = hold.pending.take();
 	if (taken.kind === "replace") return { content: { version, kind: "base", value }, ops: [["r", value]] };
@@ -1387,6 +1385,7 @@ export function storeHeld(
 		try {
 			validateValue(taken.ops);
 		} catch {
+			validateValue(value);
 			return { content: { version, kind: "base", value }, ops: [["r", value]] };
 		}
 	}
