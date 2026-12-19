@@ -102,7 +102,7 @@ type DocumentWrites = {
 
 /**
  * SQLSTATEs the commit functions raise, each for one adapter error. DU001 and DU002 reject the call; `commit_batches`
- * catches the others per batch and returns them as the refusal.
+ * returns the others as a refusal without storing the offending batch.
  */
 const commitErrorCodes: Readonly<Record<string, true>> = {
 	DU001: true,
@@ -897,8 +897,7 @@ export class PostgresStorage implements Storage {
 					if (segment.upper !== undefined && id > segment.upper) break;
 					const cached = lruGet(this.entries, id);
 					if (cached === undefined) {
-						window.ids.splice(0, index + 1);
-						window.complete = false;
+						this.entryWindows.delete(segment.conversationId);
 						segmentLower = id;
 						evicted = true;
 						break;
@@ -947,60 +946,53 @@ export class PostgresStorage implements Storage {
 		upper: number | undefined,
 		limit: number,
 	): Promise<EntryRecord[]> {
-		let window = lruGet(this.entryWindows, conversationId);
-		if (window === undefined && limit <= 2) {
-			const params: PostgresValue[] = [this.session, conversationId];
-			const clauses = ["session_id = $1", "conversation_id = $2"];
-			let mask = 0;
-			if (min !== undefined) {
-				mask |= 1;
-				clauses.push(`id >= $${params.push(min)}`);
-			}
-			if (upper !== undefined) {
-				mask |= 2;
-				clauses.push(`id <= $${params.push(upper)}`);
-			}
-			const epoch = this.commitEpoch;
-			const rows = (
-				await this.entryRows(
-					`eb_${mask}`,
-					`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
-						ORDER BY id DESC LIMIT $${params.push(limit)}`,
-					params,
-				)
-			).rows;
-			const fetched = rows.map((row) => ({ entry: parseJson<EntryRecord>(row.record), row }));
-			for (const { entry, row } of fetched) {
-				lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
-			}
-			if (min === undefined && upper === undefined && this.cacheCurrent(epoch)) {
-				lruSet(this.entryWindows, conversationId, {
-					ids: fetched.map(({ entry }) => entry.id).reverse(),
-					complete: fetched.length < limit,
-				});
-			}
-			return fetched.map(({ entry }) => entry);
-		}
-		window ??= await this.entryWindow(conversationId);
+		const window = lruGet(this.entryWindows, conversationId);
 		const out: EntryRecord[] = [];
-		let index = upper === undefined ? window.ids.length - 1 : upperBound(window.ids, upper) - 1;
-		let evictedAt: number | undefined;
-		for (; index >= 0 && out.length < limit; index--) {
-			const id = window.ids[index]!;
-			if (min !== undefined && id < min) return out;
-			const cached = lruGet(this.entries, id);
-			if (cached === undefined) {
-				window.ids.splice(0, index + 1);
-				window.complete = false;
-				evictedAt = id;
-				break;
+		const oldest = window?.ids[0];
+		if (window !== undefined) {
+			let index = upper === undefined ? window.ids.length - 1 : upperBound(window.ids, upper) - 1;
+			for (; index >= 0 && out.length < limit; index--) {
+				const id = window.ids[index]!;
+				if (min !== undefined && id < min) return out;
+				const cached = lruGet(this.entries, id);
+				if (cached === undefined) {
+					// This is no longer a contiguous tail. A later bounded scan cannot rebuild it.
+					this.entryWindows.delete(conversationId);
+					const rest = await this.descendingPage(conversationId, min, id, limit - out.length);
+					return out.concat(rest);
+				}
+				out.push(parseJson<EntryRecord>(cached.record));
 			}
-			out.push(parseJson<EntryRecord>(cached.record));
+			if (out.length >= limit || window.complete) return out;
 		}
-		if (out.length >= limit || (evictedAt === undefined && window.complete)) return out;
-		const oldest = window.ids[0];
-		const belowWindow = evictedAt === undefined && (upper === undefined || oldest === undefined || upper >= oldest);
-		const dbUpper = evictedAt !== undefined ? evictedAt : belowWindow && oldest !== undefined ? oldest - 1 : upper;
+		const contiguous = upper === undefined || (oldest !== undefined && upper >= oldest);
+		const dbUpper = contiguous && oldest !== undefined ? oldest - 1 : upper;
+		const wanted = limit - out.length;
+		const preload = window === undefined && upper === undefined && min === undefined && wanted > 2;
+		const count = preload ? Math.max(wanted, ENTRY_WINDOW_LOAD) : wanted;
+		const epoch = this.commitEpoch;
+		const fetched = await this.descendingPage(conversationId, min, dbUpper, count);
+		// Publish a new window rather than mutating the one other scans may be extending.
+		if (contiguous && this.cacheCurrent(epoch) && this.entryWindows.get(conversationId) === window) {
+			const room = ENTRY_WINDOW_MAX - (window?.ids.length ?? 0);
+			const prefix = fetched
+				.slice(0, room)
+				.map((entry) => entry.id)
+				.reverse();
+			lruSet(this.entryWindows, conversationId, {
+				ids: prefix.concat(window?.ids ?? []),
+				complete: min === undefined && fetched.length < count && fetched.length <= room,
+			});
+		}
+		return out.concat(fetched.slice(0, wanted));
+	}
+
+	private async descendingPage(
+		conversationId: ConversationId,
+		min: number | undefined,
+		upper: number | undefined,
+		limit: number,
+	): Promise<EntryRecord[]> {
 		const params: PostgresValue[] = [this.session, conversationId];
 		const clauses = ["session_id = $1", "conversation_id = $2"];
 		let mask = 0;
@@ -1008,56 +1000,21 @@ export class PostgresStorage implements Storage {
 			mask |= 1;
 			clauses.push(`id >= $${params.push(min)}`);
 		}
-		if (dbUpper !== undefined) {
+		if (upper !== undefined) {
 			mask |= 2;
-			clauses.push(`id <= $${params.push(dbUpper)}`);
+			clauses.push(`id <= $${params.push(upper)}`);
 		}
-		const wanted = limit - out.length;
-		const epoch = this.commitEpoch;
-		const rows = (
-			await this.entryRows(
-				`eb_${mask}`,
-				`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
-					ORDER BY id DESC LIMIT $${params.push(wanted)}`,
-				params,
-			)
-		).rows;
-		const fetched = rows.map((row) => ({ entry: parseJson<EntryRecord>(row.record), row }));
-		if (belowWindow && this.cacheCurrent(epoch) && this.entryWindows.get(conversationId) === window) {
-			// Contiguous with the window: keep these so a later scan of the same range needs no read. Fewer rows
-			// than asked for, with no lower bound cutting them off, means the conversation starts here.
-			for (const { entry, row } of fetched) {
-				lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
-			}
-			window.ids.unshift(...fetched.map(({ entry }) => entry.id).reverse());
-			if (fetched.length < wanted && min === undefined) window.complete = true;
-		}
-		out.push(...fetched.map(({ entry }) => entry));
-		return out;
-	}
-
-	/** The conversation's entry window, loaded from its newest entries on first use. */
-	private async entryWindow(conversationId: ConversationId): Promise<EntryWindow> {
-		let window = lruGet(this.entryWindows, conversationId);
-		if (window !== undefined) return window;
-		const epoch = this.commitEpoch;
-		const rows = (
-			await this.entryRows(
-				"ew_cv",
-				`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries}
-					WHERE session_id = $1 AND conversation_id = $2 ORDER BY id DESC LIMIT $3`,
-				[this.session, conversationId, ENTRY_WINDOW_LOAD + 1],
-			)
-		).rows;
-		const ids: EntryId[] = [];
-		for (const row of rows.slice(0, ENTRY_WINDOW_LOAD).reverse()) {
+		const { rows } = await this.entryRows(
+			`eb_${mask}`,
+			`SELECT id, record::text AS record, commit_seq FROM ${this.tables.entries} WHERE ${clauses.join(" AND ")}
+				ORDER BY id DESC LIMIT $${params.push(limit)}`,
+			params,
+		);
+		return rows.map((row) => {
 			const entry = parseJson<EntryRecord>(row.record);
 			lruSet(this.entries, entry.id, { record: row.record, commitSeq: seqFromNumber(Number(row.commit_seq)) });
-			ids.push(entry.id);
-		}
-		window = { ids, complete: rows.length <= ENTRY_WINDOW_LOAD };
-		if (this.cacheCurrent(epoch)) lruSet(this.entryWindows, conversationId, window);
-		return window;
+			return entry;
+		});
 	}
 
 	/** Reflects a committed batch in the caches. Called only after the write statement reported success. */
@@ -1083,7 +1040,9 @@ export class PostgresStorage implements Storage {
 					const record = encodeJson(write.value);
 					lruSet(this.entries, write.value.id, { record, commitSeq: seq });
 					const window = lruGet(this.entryWindows, write.value.conversationId);
-					if (window !== undefined) {
+					if (window !== undefined && (window.ids.at(-1) ?? -1) > write.value.id) {
+						this.entryWindows.delete(write.value.conversationId);
+					} else if (window !== undefined) {
 						window.ids.push(write.value.id);
 						if (window.ids.length > ENTRY_WINDOW_MAX) {
 							const heads = new Set(this.headMarkers.get(write.value.conversationId) ?? []);
@@ -1093,8 +1052,10 @@ export class PostgresStorage implements Storage {
 							window.complete = false;
 						}
 					}
-					if (write.value.head !== undefined)
-						lruGet(this.headMarkers, write.value.conversationId)?.push(write.value.id);
+					if (write.value.head !== undefined) {
+						const markers = lruGet(this.headMarkers, write.value.conversationId);
+						if (markers !== undefined) markers.splice(upperBound(markers, write.value.id), 0, write.value.id);
+					}
 					break;
 				}
 				default:

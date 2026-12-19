@@ -11,6 +11,7 @@ import type { PostgresPool } from "../src/storage/postgres/database.ts";
 import {
 	applyPostgresMigrations,
 	CURRENT_POSTGRES_SCHEMA_VERSION,
+	POSTGRES_MIGRATIONS,
 	PostgresStorage,
 	type PostgresValueCodec,
 } from "../src/storage/postgres/index.ts";
@@ -544,13 +545,12 @@ describePostgres("Postgres migrations", () => {
 	it("upgrades v3 commit functions in place without bumping schema version", async () => {
 		const fresh = `pi_durable_test_${randomUUID().replaceAll("-", "")}`;
 		try {
-			await applyPostgresMigrations(pool, fresh);
-			await pool.query(`DROP FUNCTION "${fresh}".commit_batch_locked(TEXT, BIGINT, JSON)`);
-			await pool.query(
-				`CREATE OR REPLACE FUNCTION "${fresh}".commit_batches(
-					p_session TEXT, p_owner TEXT, p_seq BIGINT, p_next_id BIGINT, p_batches JSON
-				) RETURNS JSON LANGUAGE plpgsql AS $fn$ BEGIN RETURN json_build_object('stored', 0); END $fn$`,
+			// Run the original migration history without the repeatable function update.
+			await applyPostgresMigrations(pool, fresh, [...POSTGRES_MIGRATIONS]);
+			const legacy = await pool.query<{ helper: string | null }>(
+				`SELECT to_regprocedure('"${fresh}".commit_batch_locked(text,bigint,json)') AS helper`,
 			);
+			expect(legacy.rows[0]?.helper).toBeNull();
 			await applyPostgresMigrations(pool, fresh);
 			const version = await pool.query<{ version: number }>(`SELECT version FROM "${fresh}".durable_schema`);
 			expect(version.rows).toEqual([{ version: CURRENT_POSTGRES_SCHEMA_VERSION }]);
@@ -658,8 +658,6 @@ describePostgres("PostgresStorage performance invariants", () => {
 		).rows[0]!;
 		expect(afterZeroRefuse).toEqual(beforeRefuse);
 
-		// Multi-batch commit uses a single transaction ID (zero subxids).
-		const txBefore = Number((await pool.query<{ x: string }>(`SELECT pg_current_xact_id()::text AS x`)).rows[0]!.x);
 		const entryIds: EntryId[] = [];
 		for (let i = 0; i < 8; i++) entryIds.push(await storage.mintId<EntryId>());
 		const ok = await storage.commit(
@@ -667,10 +665,13 @@ describePostgres("PostgresStorage performance invariants", () => {
 			() => {},
 			context,
 		);
-		const txAfter = Number((await pool.query<{ x: string }>(`SELECT pg_current_xact_id()::text AS x`)).rows[0]!.x);
 		expect(ok).toEqual({ kind: "stored", stored: 8 });
-		// txBefore (1) + commit_batches (1) + txAfter (1) = delta 2.
-		expect(txAfter - txBefore).toBe(2);
+		// Inspect this batch's own rows: transaction IDs consumed by other clients are irrelevant.
+		const inserted = await pool.query<{ writers: number }>(
+			`SELECT count(DISTINCT xmin::text)::int AS writers FROM "${schema}".entries WHERE session_id = $1`,
+			[session],
+		);
+		expect(inserted.rows[0]?.writers).toBe(1);
 
 		// Prefix refusal stores batches before the failing batch and advances sessions to match.
 		const keepId = await storage.mintId<EntryId>();
@@ -1003,6 +1004,71 @@ describePostgres("PostgresStorage performance invariants", () => {
 			).toHaveLength(1);
 		} finally {
 			await pool.query(`DROP SCHEMA IF EXISTS "${otherSchema}" CASCADE`);
+		}
+	});
+
+	it("does not mistake a bounded scan after eviction for the latest entries", async () => {
+		const storage = await openStorage();
+		await createRoot(storage);
+		const ids = [await storage.mintId<EntryId>(), await storage.mintId<EntryId>(), await storage.mintId<EntryId>()];
+		await commitWrites(storage, ids.map(message), context);
+		const root = { conversationId: ROOT_CONVERSATION_ID };
+		await storage.scanEntries(root, 10, undefined, context);
+
+		// Evict the entry records, but leave the root's window of IDs in the cache.
+		const other = await storage.mintId<ConversationId>();
+		const writes: StorageWrite[] = [{ type: "conversation", value: { id: other } }];
+		for (let i = 0; i < 4096; i++) {
+			writes.push({
+				type: "entry",
+				value: { id: await storage.mintId<EntryId>(), conversationId: other, kind: "message" },
+			});
+		}
+		await commitWrites(storage, writes, context);
+		const latest = async () => (await storage.scanEntries(root, 1, undefined, context)).items[0]?.id;
+		expect(await latest()).toBe(ids[2]);
+		await storage.scanEntries({ ...root, maxEntryId: ids[0] }, 10, undefined, context);
+		expect(await latest()).toBe(ids[2]);
+		const asc = await storage.scanEntries({ ...root, order: "ascending" }, 10, undefined, context);
+		expect(asc.items.map((entry) => entry.id)).toEqual(ids);
+	});
+
+	it("does not prepend an overlapping page twice", async () => {
+		const storage = await openStorage();
+		await createRoot(storage);
+		const ids = [await storage.mintId<EntryId>(), await storage.mintId<EntryId>(), await storage.mintId<EntryId>()];
+		await commitWrites(storage, ids.map(message), context);
+		const scan = (limit: number) =>
+			storage.scanEntries({ conversationId: ROOT_CONVERSATION_ID }, limit, undefined, context);
+		await scan(1);
+		await Promise.all([scan(3), scan(3)]);
+		expect((await scan(10)).items.map((entry) => entry.id)).toEqual([...ids].reverse());
+	});
+
+	it("uses one prepared query per descending range on a single connection", async () => {
+		const single = new pg.Pool({ connectionString: url, max: 1 });
+		try {
+			const storage = await PostgresStorage.open(single, {
+				session: randomUUID(),
+				schema,
+				migrate: false,
+				preparedStatements: true,
+			});
+			await createRoot(storage);
+			const ids = [
+				await storage.mintId<EntryId>(),
+				await storage.mintId<EntryId>(),
+				await storage.mintId<EntryId>(),
+			];
+			await commitWrites(storage, ids.map(message), context);
+			const root = { conversationId: ROOT_CONVERSATION_ID };
+			await storage.scanEntries({ ...root, maxEntryId: ids[0] }, 1, undefined, context);
+			await storage.scanEntries(root, 1, undefined, context);
+			const page = await storage.scanEntries(root, 10, undefined, context);
+			expect(page.items.map((entry) => entry.id)).toEqual([...ids].reverse());
+			await storage.close(context);
+		} finally {
+			await single.end();
 		}
 	});
 
