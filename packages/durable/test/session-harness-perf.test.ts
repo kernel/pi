@@ -98,9 +98,9 @@ describe("session and harness perf optimizations", () => {
 		await session.close(context);
 	});
 
-	it("skips findDocument misses for task-scoped docs on tasks created in the Session", async () => {
+	it.each([0, 60_000])("skips task document misses with retention %i ms", async (documentRetentionMs) => {
 		const storage = new CountingStorage();
-		const session = createSession(storage);
+		const session = createSession(storage, { documentRetentionMs });
 		const taskId = await session.commit(async (tx) => {
 			const c = await tx.createConversation({ ownership: { kind: "ownerless" } });
 			return tx.createTask(DummyTask, {}, { ownership: { kind: "conversation" }, conversationId: c.id });
@@ -111,9 +111,11 @@ describe("session and harness perf optimizations", () => {
 			(await tx.doc(TaskDoc, taskId, "b", null)).v = 2;
 		}, context);
 		expect(storage.findDocumentCalls).toBe(0);
-		// Existing key loads from cache; missing key still skips Storage.
+		// Immediate eviction reloads the existing key, but never needs to look up a new key.
 		await session.commit(async (tx) => {
 			expect((await tx.doc(TaskDoc, taskId, "a", null)).v).toBe(1);
+			expect(storage.findDocumentCalls).toBe(documentRetentionMs === 0 ? 1 : 0);
+			storage.findDocumentCalls = 0;
 			(await tx.doc(TaskDoc, taskId, "c", null)).v = 3;
 		}, context);
 		expect(storage.findDocumentCalls).toBe(0);
