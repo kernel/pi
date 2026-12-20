@@ -266,6 +266,8 @@ export class Transaction implements Tx {
 	/** Atomic batch; conversation and entry writes stage eagerly, while task and document writes assemble later. */
 	readonly #writes: StorageWrite[] = [];
 	readonly #createdConversationIds = new Set<ConversationId>();
+	/** Non-fork conversations created in this transaction; they have no committed documents to load. */
+	readonly #emptyCreatedConversationIds = new Set<ConversationId>();
 	readonly #forkSourceConversationIds = new Set<ConversationId>();
 	readonly #forkSourceDocumentIds = new Set<DocumentId>();
 	/** One entry per task touched by a public read, candidate write, or document-owner lookup. */
@@ -419,6 +421,7 @@ export class Transaction implements Tx {
 			this.#latestDocumentByAddress.set(entry.addressId, entry);
 		}
 		if (parent !== undefined) this.#forkSourceConversationIds.add(parent.conversationId);
+		else this.#emptyCreatedConversationIds.add(id);
 		this.#createdConversationIds.add(id);
 		this.#writes.push({ type: "conversation", value: record });
 		await this.#host.conversationCreated(this, record);
@@ -723,9 +726,13 @@ export class Transaction implements Tx {
 
 	async #acquire(entry: DocumentEntry, seed: JsonValue | undefined, skipLoad: boolean): Promise<Draft<JsonObject>> {
 		const definition = entry.definition!;
-		const loaded = skipLoad
-			? undefined
-			: await this.#host.load(definition, entry.addressId, entry.address, this.#context);
+		const scope = entry.address.scope;
+		const emptyConversation =
+			scope.kind === "conversation" && this.#emptyCreatedConversationIds.has(scope.conversationId);
+		const loaded =
+			skipLoad || emptyConversation
+				? undefined
+				: await this.#host.load(definition, entry.addressId, entry.address, this.#context);
 		this.#assertOpen();
 		if (loaded !== undefined) {
 			checkRecordScope(definition, loaded.record);
@@ -734,7 +741,6 @@ export class Transaction implements Tx {
 			entry.change = loaded.tracker.beginChange();
 			return entry.change.state;
 		}
-		const scope = entry.address.scope;
 		if (scope.kind === "conversation") await this.#requireConversation(scope.conversationId);
 		if (scope.kind === "task") {
 			const task = await this.#currentTask(scope.taskId);
@@ -786,6 +792,8 @@ export class Transaction implements Tx {
 	}
 
 	async #findRetirement(entry: DocumentEntry): Promise<void> {
+		const scope = entry.address.scope;
+		if (scope.kind === "conversation" && this.#emptyCreatedConversationIds.has(scope.conversationId)) return;
 		const gate = this.#host.touch(documentKey(entry.addressId));
 		if (gate !== undefined) await gate;
 		const record =

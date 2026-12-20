@@ -83,3 +83,12 @@ export function conversationEntries(
 		...(query.order === undefined ? {} : { order: query.order }),
 	};
 }
+
+/** Wait for every parallel read before releasing the Session line, even when one of them fails. */
+export async function readTogether<T>(reads: readonly Promise<T>[]): Promise<T[]> {
+	const results = await Promise.allSettled(reads);
+	return results.map((result) => {
+		if (result.status === "rejected") throw result.reason;
+		return result.value;
+	});
+}

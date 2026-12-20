@@ -31,7 +31,7 @@ import { InboxDoc } from "./inbox.ts";
 import { LiveDoc } from "./live.ts";
 import { ProviderDoc } from "./provider.ts";
 import { UsageDoc } from "./usage.ts";
-import { closedError } from "./util.ts";
+import { closedError, readTogether } from "./util.ts";
 
 /** Structural view of one conversation: a window over its transcript and its built-in documents (spec §9.3). */
 export type ConversationView = {
@@ -156,8 +156,41 @@ export class ConversationViews {
 		this.#session = session;
 		VIEWS.set(session, this);
 		session.followCommits((publication, context) => {
-			for (const [id, mount] of this.#mounts)
-				advance(id, mount, publication, context, (error) => this.report(error));
+			if (this.#mounts.size === 0) return;
+			let first: ConversationId | undefined;
+			let touched: Set<ConversationId> | undefined;
+			const mark = (id: ConversationId): void => {
+				if (!this.#mounts.has(id)) return;
+				if (first === undefined) {
+					first = id;
+					return;
+				}
+				if (id === first) return;
+				touched ??= new Set([first]);
+				touched.add(id);
+			};
+			for (const change of publication.changes) {
+				if (change.type === "entry") {
+					mark(change.value.conversationId);
+				} else if (
+					change.type === "document" &&
+					change.conversationId !== undefined &&
+					change.record.key === undefined &&
+					MOUNTED_KINDS.has(change.record.kind)
+				) {
+					mark(change.conversationId);
+				}
+			}
+			const report = (error: unknown): void => this.report(error);
+			if (touched !== undefined) {
+				for (const id of touched) {
+					const mount = this.#mounts.get(id);
+					if (mount !== undefined) advance(id, mount, publication, context, report);
+				}
+			} else if (first !== undefined) {
+				const mount = this.#mounts.get(first);
+				if (mount !== undefined) advance(first, mount, publication, context, report);
+			}
 		});
 		session.subscribeClose(() => {
 			this.#closed = true;
@@ -273,15 +306,19 @@ export class ConversationViews {
 		};
 	}
 
-	/** Hydrate a mount of `conversation` on the line: its documents, read through the line. */
+	/** Hydrate a mount of `conversation` on the line: its documents, read through the line in parallel. */
 	async #build(conversation: ConversationRecord, context: Context): Promise<Mount> {
+		const loadedDocs = await readTogether(
+			MOUNTED.map((token) => this.#session.conversationDocumentOnLine(token, conversation.id, context)),
+		);
 		const docs: Record<string, JsonObject> = {};
 		const incarnations = new Map<string, { id: DocumentId; version: number }>();
-		for (const token of MOUNTED) {
-			const loaded = await this.#session.conversationDocumentOnLine(token, conversation.id, context);
+		for (let index = 0; index < MOUNTED.length; index++) {
+			const loaded = loadedDocs[index];
 			if (loaded === undefined) continue;
-			docs[token.definition.kind] = loaded.value;
-			incarnations.set(token.definition.kind, { id: loaded.record.id, version: loaded.version });
+			const kind = MOUNTED[index]!.definition.kind;
+			docs[kind] = loaded.value;
+			incarnations.set(kind, { id: loaded.record.id, version: loaded.version });
 		}
 		return { conversation, docs, incarnations, observers: new Set() };
 	}

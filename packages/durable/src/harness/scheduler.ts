@@ -63,7 +63,7 @@ import type {
 	TaskInspection,
 	Wake,
 } from "./types.ts";
-import { closedError, conversationEntries, optionalExtension, scanAll, Waiters } from "./util.ts";
+import { closedError, conversationEntries, optionalExtension, readTogether, scanAll, Waiters } from "./util.ts";
 
 type AnyTaskRecord = TaskRecord<JsonValue, JsonValue, JsonValue>;
 /** A record that can still run code: pending, running, waiting, or sleeping. */
@@ -77,6 +77,7 @@ type ErasedRuntime = TaskRuntime<JsonValue, Checkpoint, JsonValue, object>;
 type ErasedRunningTask = RunningTask<JsonValue, Checkpoint, JsonValue>;
 
 const SCAN_PAGE_SIZE = 256;
+const OWNER_READ_CONCURRENCY = 8;
 const NO_KEYS: readonly string[] = [];
 const LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"] as const;
 
@@ -201,6 +202,12 @@ type Overlay = {
 
 /** Tasks a finalize pass has made terminal in its commit so far. */
 type Finalized = { has(id: TaskId): boolean };
+
+/** In-flight Storage reads shared across parallel `#loadChain()` calls within one `#loadScopes()` pass. */
+type ChainReads = {
+	readonly tasks: Map<TaskId, Promise<AnyTaskRecord | undefined>>;
+	readonly conversations: Map<ConversationId, Promise<ConversationRecord | undefined>>;
+};
 
 /** A node of the downward index: a task, or a conversation as `c<id>`. */
 type Node = TaskId | `c${number}`;
@@ -493,10 +500,9 @@ export class TaskScheduler {
 		await this.#session.commitWith(async (tx) => {
 			await this.#published();
 			// Every table read before the first write.
-			const scans = [];
-			for (const status of LIVE_STATUSES) {
-				scans.push(await scanAll((cursor) => tx.scanTasks({ status }, SCAN_PAGE_SIZE, cursor)));
-			}
+			const scans = await readTogether(
+				LIVE_STATUSES.map((status) => scanAll((cursor) => tx.scanTasks({ status }, SCAN_PAGE_SIZE, cursor))),
+			);
 			for (const records of scans) {
 				for (const record of records) {
 					this.#track(undefined, record);
@@ -1279,9 +1285,12 @@ export class TaskScheduler {
 	 * on the Session line; returns the latter. Reads through the line's Storage, so it may run inside a commit callback.
 	 */
 	async #loadScopes(queued: boolean): Promise<ConversationId[]> {
-		for (const id of [...this.#unloaded]) {
-			// An earlier load in this loop may have passed it.
-			if (this.#unloaded.has(id)) await this.#loadChain({ kind: "task", task: id });
+		const reads: ChainReads = { tasks: new Map(), conversations: new Map() };
+		if (this.#unloaded.size > 0) {
+			await this.#loadChains(
+				[...this.#unloaded].map((task) => ({ kind: "task", task })),
+				reads,
+			);
 		}
 		if (!queued) return [];
 		// A scan, which cannot be keyed: it waits for every unpublished commit.
@@ -1290,8 +1299,18 @@ export class TaskScheduler {
 		);
 		const inputs = submissions.filter((submission) => submission.type === "input");
 		const conversations = [...new Set(inputs.map((submission) => submission.conversationId))];
-		for (const id of conversations) await this.#loadChain({ kind: "conversation", conversation: id });
+		await this.#loadChains(
+			conversations.map((conversation) => ({ kind: "conversation", conversation })),
+			reads,
+		);
 		return conversations;
+	}
+
+	async #loadChains(starts: readonly Up[], reads: ChainReads): Promise<void> {
+		for (let i = 0; i < starts.length; i += OWNER_READ_CONCURRENCY) {
+			const page = starts.slice(i, i + OWNER_READ_CONCURRENCY);
+			await readTogether(page.map((start) => this.#loadChain(start, undefined, reads)));
+		}
 	}
 
 	/**
@@ -1300,7 +1319,7 @@ export class TaskScheduler {
 	 * a cancelled owner, so it makes the next reconcile derive cascade marks. The nodes it installs stay until the job's
 	 * commit is published (`#pin()`).
 	 */
-	async #loadChain(start: Up, overlay?: Overlay): Promise<void> {
+	async #loadChain(start: Up, overlay?: Overlay, reads?: ChainReads): Promise<void> {
 		const passed: TaskId[] = [];
 		let installed = false;
 		let at: Up | undefined = start;
@@ -1314,16 +1333,21 @@ export class TaskScheduler {
 					if (node !== undefined && !this.#unloaded.has(id)) break;
 					if (node === undefined) {
 						// Through the line's Storage: a task whose creation or end is not published yet waits for it.
-						const record = await this.#session.lineStorage.task(id, this.#context);
+						let read: Promise<AnyTaskRecord | undefined> | undefined = reads?.tasks.get(id);
+						if (read === undefined) {
+							read = this.#session.lineStorage.task(id, this.#context);
+							reads?.tasks.set(id, read);
+						}
+						const record = await read;
 						if (record === undefined) return;
 						node = nodeOf(record);
-						if (record.state.status === "terminal") {
+						if (record.state.status === "terminal" && !this.#live.has(id) && !this.#settled.has(id)) {
 							this.#settle(id, node);
 							this.#pin(id);
 							installed = true;
+							// A loaded node can reveal a cancelling owner: the next reconcile derives marks again.
+							this.#scheduleReconcile();
 						}
-						// A loaded node can reveal a cancelling owner: the next reconcile derives marks again.
-						this.#scheduleReconcile();
 					}
 					passed.push(id);
 					at = parentOf(node);
@@ -1332,13 +1356,22 @@ export class TaskScheduler {
 					if (edge === undefined) {
 						// Through the line's Storage: a conversation whose creation is not published yet waits for it, so a missing
 						// record is never mistaken for an ownerless one.
-						const record = await this.#session.lineStorage.conversation(at.conversation, this.#context);
+						const conversationId: ConversationId = at.conversation;
+						let read: Promise<ConversationRecord | undefined> | undefined =
+							reads?.conversations.get(conversationId);
+						if (read === undefined) {
+							read = this.#session.lineStorage.conversation(conversationId, this.#context);
+							reads?.conversations.set(conversationId, read);
+						}
+						const record = await read;
 						edge = record?.owner?.taskId ?? null;
-						this.#setEdge(at.conversation, edge);
-						this.#pin(conversationNode(at.conversation));
-						installed = true;
-						// A loaded node can reveal a cancelling owner: the next reconcile derives marks again.
-						this.#scheduleReconcile();
+						if (this.#edges.get(conversationId) === undefined) {
+							this.#setEdge(conversationId, edge);
+							this.#pin(conversationNode(conversationId));
+							installed = true;
+							// A loaded node can reveal a cancelling owner: the next reconcile derives marks again.
+							this.#scheduleReconcile();
+						}
 					}
 					at = edge === null ? undefined : { kind: "task", task: edge };
 				}
